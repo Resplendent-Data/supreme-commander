@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 mod apps;
+mod brand;
 mod clipboard_history;
 mod icons;
 mod macos_observer;
@@ -160,6 +161,10 @@ fn spawn_app_scan(handle: AppHandle<SupremeCommanderState>) {
 
 fn on_app_key(s: &mut SupremeCommanderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
+        Key::Escape | Key::Enter if s.wordmark_height.is_some() => {
+            s.return_to_search(tx);
+            true
+        }
         Key::Escape => {
             if s.mode == state::PanelMode::Clipboard {
                 s.exit_clipboard_mode(tx);
@@ -490,6 +495,44 @@ mod tests {
         );
         rt.frame(0.0);
         rt
+    }
+
+    #[test]
+    fn wordmark_pauses_search_and_restores_focus_and_selection() {
+        let mut rt = make_runtime("a");
+        rt.on_key = Some(on_app_key);
+        rt.key(KeyEvent::from(Key::Down));
+        rt.frame(0.1);
+        assert_eq!(rt.state.selected, 1);
+
+        let click = |rt: &mut Runtime<SupremeCommanderState>, key: &str| {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.frame(1.0);
+        };
+        for escape in [false, true] {
+            click(&mut rt, "sc-monogram");
+            assert!(rt.find("sc-wordmark").is_some());
+            assert!(rt.find("search-input").is_none());
+            rt.key(KeyEvent::from(Key::Text("x".into())));
+            rt.frame(1.0 / 60.0);
+            if escape {
+                rt.key(KeyEvent::from(Key::Escape));
+                rt.frame(0.0);
+                rt.frame(1.0);
+            } else {
+                click(&mut rt, "sc-wordmark");
+            }
+            assert_ne!(rt.shell_request, Some(Shell::Close));
+            assert_eq!(rt.state.query.text, "a");
+            assert_eq!(rt.state.selected, 1);
+            assert!(rt.state.query.focused);
+        }
+        rt.key(KeyEvent::from(Key::Text("b".into())));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.query.text, "ab");
     }
 
     #[test]

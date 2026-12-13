@@ -48,6 +48,8 @@ pub enum CopyToast {
 
 pub struct SupremeCommanderState {
     pub mode: PanelMode,
+    /// Freeze the current panel height while the wordmark replaces its contents.
+    pub wordmark_height: Option<f32>,
     pub query: TextEdit,
     pub apps: Vec<AppEntry>,
     pub indexing: bool,
@@ -97,6 +99,7 @@ impl SupremeCommanderState {
         query.focused = true;
         Self {
             mode: PanelMode::Launcher,
+            wordmark_height: None,
             query,
             apps: Vec::new(),
             indexing: true,
@@ -306,6 +309,7 @@ impl SupremeCommanderState {
     }
 
     pub fn enter_clipboard_mode(&mut self, initial_filter: &str, tx: &mut Tx) {
+        self.wordmark_height = None;
         self.mode = PanelMode::Clipboard;
         self.query = TextEdit::new(initial_filter);
         self.query.focused = true;
@@ -318,6 +322,7 @@ impl SupremeCommanderState {
     }
 
     pub fn exit_clipboard_mode(&mut self, tx: &mut Tx) {
+        self.wordmark_height = None;
         self.mode = PanelMode::Launcher;
         self.query.clear();
         self.query.focused = true;
@@ -631,7 +636,15 @@ impl SupremeCommanderState {
         tx.wake_at(hide_at.unwrap_or(expires_at));
     }
 
+    pub fn return_to_search(&mut self, tx: &mut Tx) {
+        self.wordmark_height = None;
+        self.query.focused = true;
+        tx.focus("search-input", false);
+        tx.animated();
+    }
+
     pub fn dismiss(&mut self, tx: &mut Tx) {
+        self.wordmark_height = None;
         self.mode = PanelMode::Launcher;
         self.cmd_held = false;
         self.copy_toast = CopyToast::Idle;
@@ -816,6 +829,7 @@ impl SupremeCommanderState {
 
     /// Shows SupremeCommander at the memorized drag position (or dead center of screen if never dragged).
     pub fn summon(&mut self, tx: &mut Tx) {
+        self.wordmark_height = None;
         self.mode = PanelMode::Launcher;
         self.cmd_held = false;
         self.copy_toast = CopyToast::Idle;

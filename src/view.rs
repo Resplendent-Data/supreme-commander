@@ -30,12 +30,28 @@ pub fn view(s: &SupremeCommanderState, cx: &mut Cx<SupremeCommanderState>) -> El
     let dark = cx.system_dark();
     let p = theme::palette(dark);
 
-    let search_bar = build_search_bar(s, &p);
-    let body = match s.mode {
-        PanelMode::Launcher => build_results_body(s, &p, dark),
-        PanelMode::Clipboard => build_clipboard_body(s, &p),
+    let content = if let Some(height) = s.wordmark_height {
+        crate::brand::wordmark(height, dark, &p)
+    } else {
+        let body = match s.mode {
+            PanelMode::Launcher => build_results_body(s, &p, dark),
+            PanelMode::Clipboard => build_clipboard_body(s, &p),
+        };
+        col()
+            .key("sc-search-content")
+            .w_full()
+            .transition(Transition::offset(0.0, -14.0).combined(Transition::blur_replace()))
+            .transition_motion(
+                rune::Curve::tween(0.18, rune::Easing::EASE_OUT),
+                rune::Curve::tween(0.18, rune::Easing::EASE_IN),
+            )
+            .enter_delay(0.23)
+            .child(build_search_bar(s, &p))
+            .child(hairline(p.divider))
+            .child(body)
+            .child(hairline(p.divider))
+            .child(build_footer(s, &p, dark, cx.window_size().1))
     };
-    let footer = build_footer(s, &p);
 
     let sheen = el().key("sc-sheen").w_full().h(1.0).fill(p.top_sheen);
 
@@ -49,11 +65,7 @@ pub fn view(s: &SupremeCommanderState, cx: &mut Cx<SupremeCommanderState>) -> El
         .fill(p.frost)
         .border(1.0, p.rim_border)
         .child(sheen)
-        .child(search_bar)
-        .child(hairline(p.divider))
-        .child(body)
-        .child(hairline(p.divider))
-        .child(footer);
+        .child(content);
 
     // Outer Liquid Glass host. No fixed/full height so `App::fit_content_height()` springs cleanly.
     col()
@@ -108,13 +120,13 @@ fn build_search_bar(s: &SupremeCommanderState, p: &Palette) -> El {
     let placeholder = if in_clipboard {
         "Search clipboard history…"
     } else {
-        "Search apps or calculate…"
+        "Search"
     };
 
     let input_style = TextStyle::new(19.0, 440.0).lh(26.0);
     let field = text_input(&s.query, input_style)
         .key("search-input")
-        .label(if in_clipboard { "Search clipboard history" } else { "Search apps or calculate" })
+        .label(if in_clipboard { "Search clipboard history" } else { "Search" })
         .single_line()
         .grow(1.0)
         .shrink()
@@ -1335,7 +1347,7 @@ fn render_highlighted_name(
         .color(base_color)
 }
 
-fn build_footer(s: &SupremeCommanderState, p: &Palette) -> El {
+fn build_footer(s: &SupremeCommanderState, p: &Palette, dark: bool, height: f32) -> El {
     let left_status = if let Some(toast) = s.toast_label() {
         row()
             .gap(6.0)
@@ -1409,7 +1421,7 @@ fn build_footer(s: &SupremeCommanderState, p: &Palette) -> El {
         } else if s.results.has_math && s.selected == 0 {
             "Instant Calculator".to_owned()
         } else {
-            format!("{} apps", s.apps.len())
+            String::new()
         };
         row()
             .center_y()
@@ -1460,10 +1472,13 @@ fn build_footer(s: &SupremeCommanderState, p: &Palette) -> El {
         .key("sc-footer")
         .w_full()
         .h(FOOTER_HEIGHT)
-        .px(16.0)
+        .pl(10.0)
+        .pr(16.0)
+        .gap(6.0)
         .center_y()
         .fill(p.footer_bg)
         .window_drag()
+        .child(crate::brand::button(height, dark, p))
         .child(left_status)
         .child(spacer())
         .child(hints)
