@@ -1,10 +1,13 @@
-//! Zero-permission macOS workspace & pasteboard observers via `NSWorkspace` and `NSPasteboard`.
+//! macOS workspace, pasteboard, and auto-paste helpers via `NSWorkspace`, `NSPasteboard`, and `CGEvent`.
 //!
 //! - `MacAppObserver` subscribes to `NSWorkspaceDidActivateApplicationNotification` and snapshots
 //!   currently running regular applications on startup so SupremeCommander's predictor continuously learns
 //!   real app usage with 0% idle CPU and without requiring Accessibility or Screen Recording permissions.
 //! - `MacClipboardMonitor` watches `NSPasteboard.generalPasteboard.changeCount` on a lightweight
 //!   background thread, skipping concealed/transient password-manager entries.
+//! - `schedule_paste_after_copy` waits for the recopied clip to land on `NSPasteboard` and for the
+//!   launcher panel to hide, then posts a clean synthetic `⌘V` into the previously active application
+//!   (using macOS Accessibility permission).
 
 #![allow(unsafe_code)]
 
@@ -53,12 +56,14 @@ const CONCEALED_PASTEBOARD_TYPES: &[&str] = &[
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::JoinHandle;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2::{ClassType, MainThreadMarker, msg_send};
     use objc2_app_kit::{
         NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSPasteboard, NSPasteboardTypePNG,
@@ -69,6 +74,24 @@ mod platform {
     use crate::clipboard_history::{MAX_IMAGE_BYTES, persist_image_png};
 
     const MAX_TIFF_BYTES: usize = 8 * MAX_IMAGE_BYTES;
+    const KVK_ANSI_V: u16 = 0x09;
+    const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+    const K_CG_SESSION_EVENT_TAP: u32 = 1;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+    const NX_DEVICE_LCMD_KEY_MASK: u64 = 0x0000_0008;
+    const K_UC_KEY_ACTION_DOWN: u16 = 0;
+    const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 0x0000_0001;
+    /// High byte of Carbon `cmdKey` (`1 << 8`), passed to `UCKeyTranslate`.
+    const CMD_MODIFIER_KEY_STATE: u32 = 1;
+    const PASTEBOARD_WAIT_TIMEOUT: Duration = Duration::from_millis(450);
+    const PANEL_HIDE_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+    const APP_REACTIVATE_WAIT_TIMEOUT: Duration = Duration::from_millis(200);
+    const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(45);
+    const KEY_UP_DELAY: Duration = Duration::from_millis(6);
+    const POLL_STEP: Duration = Duration::from_millis(4);
+
+    static PASTE_GENERATION: AtomicU64 = AtomicU64::new(0);
+    static PROMPTED_ACCESSIBILITY: AtomicBool = AtomicBool::new(false);
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -76,6 +99,69 @@ mod platform {
         fn CGDisplayVendorNumber(display: u32) -> u32;
         fn CGDisplayModelNumber(display: u32) -> u32;
         fn CGDisplaySerialNumber(display: u32) -> u32;
+        fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+        fn CGEventSourceSetKeyboardType(source: *mut c_void, keyboard_type: u32);
+        fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
+        fn CGEventCreateKeyboardEvent(
+            source: *mut c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+        fn CFDataGetLength(data: *const c_void) -> isize;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+        fn AXIsProcessTrusted() -> u8;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
+    }
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+        fn TISCopyCurrentKeyboardLayoutInputSource() -> *const c_void;
+        fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> *const c_void;
+        fn TISGetInputSourceProperty(
+            source: *const c_void,
+            property_key: *const c_void,
+        ) -> *const c_void;
+        fn LMGetKbdType() -> u8;
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn UCKeyTranslate(
+            key_layout_ptr: *const c_void,
+            virtual_key_code: u16,
+            key_action: u16,
+            modifier_key_state: u32,
+            keyboard_type: u32,
+            key_translate_options: u32,
+            dead_key_state: *mut u32,
+            max_string_length: usize,
+            actual_string_length: *mut usize,
+            unicode_string: *mut u16,
+        ) -> i32;
     }
 
     /// `NSApplicationActivationPolicyRegular` = 0 (ignores menu-bar agents and background daemons).
@@ -615,6 +701,325 @@ mod platform {
             Some(PathBuf::from(path_str))
         }
     }
+
+    /// Returns `true` if macOS Accessibility permission is granted for SupremeCommander (required to
+    /// synthesize `⌘V` into the previously active application).
+    pub fn accessibility_trusted() -> bool {
+        // SAFETY: `AXIsProcessTrusted` takes no arguments and queries macOS TCC live.
+        unsafe { AXIsProcessTrusted() != 0 }
+    }
+
+    /// Checks macOS Accessibility trust and, when untrusted, optionally triggers the native macOS
+    /// Accessibility permission dialog (`force_prompt = false` prompts at most once per launch).
+    pub fn request_accessibility_permission(force_prompt: bool) -> bool {
+        if accessibility_trusted() {
+            return true;
+        }
+        if !force_prompt && PROMPTED_ACCESSIBILITY.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if force_prompt {
+            PROMPTED_ACCESSIBILITY.store(true, Ordering::Release);
+        }
+        // SAFETY: constructs a valid 1-entry `CFDictionary` `{ kAXTrustedCheckOptionPrompt: true }`,
+        // passes it to `AXIsProcessTrustedWithOptions`, and releases the dictionary immediately.
+        unsafe {
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [kCFBooleanTrue];
+            let dict = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+                (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
+            );
+            if dict.is_null() {
+                return AXIsProcessTrusted() != 0;
+            }
+            let trusted = AXIsProcessTrustedWithOptions(dict) != 0;
+            CFRelease(dict);
+            trusted
+        }
+    }
+
+    /// Returns the current `NSPasteboard.generalPasteboard.changeCount`, used to synchronize
+    /// auto-paste with Rune's background clipboard worker.
+    pub fn pasteboard_change_count() -> Option<isize> {
+        autoreleasepool(|_| {
+            // SAFETY: `NSPasteboard.generalPasteboard` and `changeCount` are thread-safe read-only calls.
+            unsafe {
+                let pb: Option<Retained<NSPasteboard>> =
+                    msg_send![NSPasteboard::class(), generalPasteboard];
+                pb.map(|p| p.changeCount())
+            }
+        })
+    }
+
+    /// Returns the PID of the currently frontmost macOS application if it is not SupremeCommander itself.
+    pub fn frontmost_non_self_pid() -> Option<i32> {
+        let own_pid = std::process::id() as i32;
+        autoreleasepool(|_| {
+            let cls = AnyClass::get(c"NSWorkspace")?;
+            // SAFETY: standard read-only `NSWorkspace` / `NSRunningApplication` getters.
+            unsafe {
+                let workspace: *mut AnyObject = msg_send![cls, sharedWorkspace];
+                if workspace.is_null() {
+                    return None;
+                }
+                let front: Option<Retained<NSRunningApplication>> =
+                    msg_send![workspace, frontmostApplication];
+                let app = front?;
+                let pid: i32 = msg_send![&*app, processIdentifier];
+                if pid > 0 && pid != own_pid { Some(pid) } else { None }
+            }
+        })
+    }
+
+    /// Schedules a synthetic `⌘V` into the previously active application after the recopied clip
+    /// commits to `NSPasteboard` and SupremeCommander's launcher panel hides.
+    ///
+    /// Returns `true` when Accessibility permission is granted and the paste has been scheduled;
+    /// returns `false` (and prompts once per session) when Accessibility permission is missing.
+    pub fn schedule_paste_after_copy(
+        before_change_count: Option<isize>,
+        target_pid: Option<i32>,
+        is_panel_visible: impl Fn() -> bool + Send + 'static,
+    ) -> bool {
+        if !accessibility_trusted() {
+            let _ = request_accessibility_permission(false);
+            return false;
+        }
+
+        // Resolve keyboard layout keycode for `'v'` on the main thread (HIToolbox TIS requirement).
+        let (v_keycode, kbd_type) = resolve_paste_keycode_and_kbd_type();
+        let generation = PASTE_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+
+        let _ = std::thread::Builder::new()
+            .name("supremecommander-paste".to_owned())
+            .spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // 1. Wait for Rune's clipboard worker to finish writing the recopied clip.
+                    let pb_deadline = Instant::now() + PASTEBOARD_WAIT_TIMEOUT;
+                    while Instant::now() < pb_deadline {
+                        if PASTE_GENERATION.load(Ordering::Acquire) != generation {
+                            return;
+                        }
+                        if pasteboard_ready_after(before_change_count) {
+                            break;
+                        }
+                        std::thread::sleep(POLL_STEP);
+                    }
+
+                    // 2. Wait for SupremeCommander's non-activating panel to finish ordering out.
+                    let hide_deadline = Instant::now() + PANEL_HIDE_WAIT_TIMEOUT;
+                    while is_panel_visible() && Instant::now() < hide_deadline {
+                        if PASTE_GENERATION.load(Ordering::Acquire) != generation {
+                            return;
+                        }
+                        std::thread::sleep(POLL_STEP);
+                    }
+
+                    // 3. If SupremeCommander was activated (e.g. summoned via menu bar), hand focus back.
+                    if current_app_is_active()
+                        && let Some(pid) = target_pid
+                    {
+                        activate_app_by_pid(pid);
+                        let focus_deadline = Instant::now() + APP_REACTIVATE_WAIT_TIMEOUT;
+                        while current_app_is_active() && Instant::now() < focus_deadline {
+                            if PASTE_GENERATION.load(Ordering::Acquire) != generation {
+                                return;
+                            }
+                            std::thread::sleep(POLL_STEP);
+                        }
+                    }
+
+                    // 4. Let WindowServer finish handing key-window responder status back.
+                    std::thread::sleep(FOCUS_SETTLE_DELAY);
+
+                    // Abort if a newer paste superseded us or the user immediately re-summoned SupremeCommander.
+                    if PASTE_GENERATION.load(Ordering::Acquire) != generation
+                        || is_panel_visible()
+                        || !accessibility_trusted()
+                    {
+                        return;
+                    }
+
+                    // 5. Post a clean synthetic `⌘V` keystroke into the active login session.
+                    post_cmd_v(v_keycode, kbd_type);
+                }));
+            });
+
+        true
+    }
+
+    fn pasteboard_ready_after(before_change_count: Option<isize>) -> bool {
+        autoreleasepool(|_| {
+            // SAFETY: `NSPasteboard.generalPasteboard` is thread-safe for read-only inspection.
+            unsafe {
+                let pb: Option<Retained<NSPasteboard>> =
+                    msg_send![NSPasteboard::class(), generalPasteboard];
+                let Some(pb) = pb else {
+                    return true;
+                };
+                if let Some(before) = before_change_count
+                    && pb.changeCount() == before
+                {
+                    return false;
+                }
+                pb.types().is_some_and(|t| t.count() > 0)
+            }
+        })
+    }
+
+    fn current_app_is_active() -> bool {
+        autoreleasepool(|_| {
+            let Some(cls) = AnyClass::get(c"NSRunningApplication") else {
+                return false;
+            };
+            // SAFETY: `NSRunningApplication.currentApplication.isActive` is thread-safe.
+            unsafe {
+                let current: *const AnyObject = msg_send![cls, currentApplication];
+                if current.is_null() {
+                    return false;
+                }
+                let active: Bool = msg_send![current, isActive];
+                active.as_bool()
+            }
+        })
+    }
+
+    fn activate_app_by_pid(pid: i32) {
+        if pid <= 0 {
+            return;
+        }
+        autoreleasepool(|_| {
+            let Some(cls) = AnyClass::get(c"NSRunningApplication") else {
+                return;
+            };
+            // SAFETY: `runningApplicationWithProcessIdentifier:` and `activateWithOptions:` are
+            // thread-safe AppKit methods; `2usize` = `NSApplicationActivateIgnoringOtherApps`.
+            unsafe {
+                let app: Option<Retained<NSRunningApplication>> =
+                    msg_send![cls, runningApplicationWithProcessIdentifier: pid];
+                if let Some(app) = app {
+                    let _: Bool = msg_send![&*app, activateWithOptions: 2usize];
+                }
+            }
+        });
+    }
+
+    /// Resolves the virtual keycode for `⌘V` on the active macOS keyboard layout (handling QWERTY,
+    /// Dvorak, Dvorak-Qwerty⌘, Colemak, AZERTY, and non-Latin layouts via ASCII-capable fallback).
+    /// Must be called on the main thread; falls back safely to ANSI `'v'` (`0x09`) off-main.
+    fn resolve_paste_keycode_and_kbd_type() -> (u16, Option<u32>) {
+        if MainThreadMarker::new().is_none() {
+            return (KVK_ANSI_V, None);
+        }
+        // SAFETY: verified on main thread via `MainThreadMarker`; HIToolbox `LMGetKbdType` and
+        // `TISCopy*` follow CoreFoundation Create/Get ownership rules.
+        unsafe {
+            let kbd_type = u32::from(LMGetKbdType());
+            let mut keycode = None;
+
+            let current = TISCopyCurrentKeyboardLayoutInputSource();
+            if !current.is_null() {
+                keycode = find_keycode_for_char_in_source(current, 'v', kbd_type);
+                CFRelease(current);
+            }
+            if keycode.is_none() {
+                let ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+                if !ascii.is_null() {
+                    keycode = find_keycode_for_char_in_source(ascii, 'v', kbd_type);
+                    CFRelease(ascii);
+                }
+            }
+
+            (keycode.unwrap_or(KVK_ANSI_V), Some(kbd_type))
+        }
+    }
+
+    unsafe fn find_keycode_for_char_in_source(
+        source: *const c_void,
+        target: char,
+        kbd_type: u32,
+    ) -> Option<u16> {
+        let data = unsafe { TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) };
+        if data.is_null() {
+            return None;
+        }
+        let len = unsafe { CFDataGetLength(data) };
+        if len <= 0 {
+            return None;
+        }
+        let layout_ptr = unsafe { CFDataGetBytePtr(data) }.cast::<c_void>();
+        if layout_ptr.is_null() {
+            return None;
+        }
+
+        for modifier_state in [CMD_MODIFIER_KEY_STATE, 0u32] {
+            for code in 0u16..128 {
+                let mut dead_key_state = 0u32;
+                let mut chars = [0u16; 4];
+                let mut actual_len = 0usize;
+                let status = unsafe {
+                    UCKeyTranslate(
+                        layout_ptr,
+                        code,
+                        K_UC_KEY_ACTION_DOWN,
+                        modifier_state,
+                        kbd_type,
+                        K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK,
+                        &mut dead_key_state,
+                        chars.len(),
+                        &mut actual_len,
+                        chars.as_mut_ptr(),
+                    )
+                };
+                if status == 0
+                    && actual_len == 1
+                    && let Some(ch) = char::from_u32(u32::from(chars[0]))
+                    && ch.eq_ignore_ascii_case(&target)
+                {
+                    return Some(code);
+                }
+            }
+        }
+        None
+    }
+
+    fn post_cmd_v(v_keycode: u16, kbd_type: Option<u32>) {
+        // SAFETY: CoreGraphics `CGEventSourceCreate`, `CGEventCreateKeyboardEvent`, `CGEventPost`,
+        // and `CFRelease` are thread-safe C APIs; every non-null CF object is released exactly once.
+        unsafe {
+            let source = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
+            if source.is_null() {
+                return;
+            }
+            if let Some(kt) = kbd_type {
+                CGEventSourceSetKeyboardType(source, kt);
+            }
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+
+            let key_down = CGEventCreateKeyboardEvent(source, v_keycode, true);
+            let key_up = CGEventCreateKeyboardEvent(source, v_keycode, false);
+            if !key_down.is_null() && !key_up.is_null() {
+                let flags = K_CG_EVENT_FLAG_MASK_COMMAND | NX_DEVICE_LCMD_KEY_MASK;
+                CGEventSetFlags(key_down, flags);
+                CGEventSetFlags(key_up, flags);
+                CGEventPost(K_CG_SESSION_EVENT_TAP, key_down);
+                std::thread::sleep(KEY_UP_DELAY);
+                CGEventPost(K_CG_SESSION_EVENT_TAP, key_up);
+            }
+            if !key_up.is_null() {
+                CFRelease(key_up);
+            }
+            if !key_down.is_null() {
+                CFRelease(key_down);
+            }
+            CFRelease(source);
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -657,9 +1062,35 @@ mod platform {
     pub fn is_display_connected(_key: &str) -> bool {
         true
     }
+
+    pub fn accessibility_trusted() -> bool {
+        true
+    }
+
+    pub fn request_accessibility_permission(_force_prompt: bool) -> bool {
+        true
+    }
+
+    pub fn pasteboard_change_count() -> Option<isize> {
+        None
+    }
+
+    pub fn frontmost_non_self_pid() -> Option<i32> {
+        None
+    }
+
+    pub fn schedule_paste_after_copy(
+        _before_change_count: Option<isize>,
+        _target_pid: Option<i32>,
+        _is_panel_visible: impl Fn() -> bool + Send + 'static,
+    ) -> bool {
+        true
+    }
 }
 
 pub use platform::{
-    MacAppObserver, MacClipboardMonitor, active_screen, is_display_connected,
-    screen_for_logical_point, snapshot_workspace,
+    MacAppObserver, MacClipboardMonitor, accessibility_trusted, active_screen,
+    frontmost_non_self_pid, is_display_connected, pasteboard_change_count,
+    request_accessibility_permission, schedule_paste_after_copy, screen_for_logical_point,
+    snapshot_workspace,
 };

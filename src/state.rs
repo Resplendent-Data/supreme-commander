@@ -15,7 +15,9 @@ use crate::clipboard_history::{
     ClipEntry, ClipImageMeta, ClipKind, ClipboardHistory, PromotedClip, read_image_clip_png,
 };
 use crate::macos_observer::{
-    ObservedClip, ScreenInfo, active_screen, is_display_connected, screen_for_logical_point,
+    ObservedClip, ScreenInfo, accessibility_trusted, active_screen, frontmost_non_self_pid,
+    is_display_connected, pasteboard_change_count, request_accessibility_permission,
+    schedule_paste_after_copy, screen_for_logical_point,
 };
 use crate::predictor::{AppPredictor, PredictContext, canonical_key};
 use crate::prefs::{Prefs, RelativePosition};
@@ -32,11 +34,24 @@ const DRAG_SAVE_DEBOUNCE_SECS: f64 = 0.35;
 /// is ignored so OS-clamped moves never overwrite the user's memorized position.
 const SCREEN_CHANGE_GRACE_SECS: f64 = 1.2;
 
+/// Deep link into macOS System Settings → Privacy & Security → Accessibility.
+pub const ACCESSIBILITY_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
 /// Active view mode inside the SupremeCommander panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelMode {
     Launcher,
     Clipboard,
+}
+
+/// What to do after placing a selected clipboard history entry onto the system clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipCopyBehavior {
+    /// Copy to the system clipboard, keep the panel open, and show the "Copied" toast (`⌘C`, `⌘↩`).
+    CopyOnly,
+    /// Copy to the system clipboard, dismiss the panel, and immediately paste (`⌘V`) into the active app (`↩`, `⌘1`–`⌘0`, click).
+    CopyAndPaste,
 }
 
 /// Copy confirmation feedback timer state.
@@ -91,6 +106,15 @@ pub struct SupremeCommanderState {
     pub pending_pos_save_at: Option<f64>,
     /// Keeps the panel open when invoked via headless or `--no-auto-hide` debugging.
     pub auto_hide_on_blur: bool,
+    /// Enables synthetic `⌘V` auto-paste after copying a clip (disabled in headless scenes and tests).
+    pub live_paste: bool,
+    /// Cached macOS Accessibility trust state (refreshed when entering Clipboard mode or pasting).
+    pub accessibility_trusted: bool,
+    /// Last observed non-self frontmost app PID, used to restore focus if SupremeCommander became active.
+    pub last_frontmost_pid: Option<i32>,
+    /// Counts auto-paste dispatches during unit tests without posting real OS key events.
+    #[cfg(test)]
+    pub paste_requests: usize,
 }
 
 impl SupremeCommanderState {
@@ -128,6 +152,11 @@ impl SupremeCommanderState {
             ignore_drag_until: 0.0,
             pending_pos_save_at: None,
             auto_hide_on_blur,
+            live_paste: false,
+            accessibility_trusted: true,
+            last_frontmost_pid: None,
+            #[cfg(test)]
+            paste_requests: 0,
         }
     }
 
@@ -259,6 +288,11 @@ impl SupremeCommanderState {
     pub fn set_workspace_snapshot(&mut self, frontmost: Option<PathBuf>, running: HashSet<PathBuf>) {
         self.frontmost_app = frontmost.as_deref().map(canonical_key);
         self.running_apps = running.iter().map(|p| canonical_key(p)).collect();
+        if self.live_paste
+            && let Some(pid) = frontmost_non_self_pid()
+        {
+            self.last_frontmost_pid = Some(pid);
+        }
         self.recompute_results();
     }
 
@@ -267,6 +301,11 @@ impl SupremeCommanderState {
         let key = canonical_key(bundle_path);
         self.frontmost_app = Some(key.clone());
         self.running_apps.insert(key.clone());
+        if self.live_paste
+            && let Some(pid) = frontmost_non_self_pid()
+        {
+            self.last_frontmost_pid = Some(pid);
+        }
         self.predictor.record_activation(&key);
         // Only recompute immediately if panel is hidden or query is empty so typing never shifts.
         if self.query.text.trim().is_empty() {
@@ -315,6 +354,12 @@ impl SupremeCommanderState {
         self.query.focused = true;
         self.copy_toast = CopyToast::Idle;
         self.clip_selected = 0;
+        if self.live_paste {
+            self.accessibility_trusted = accessibility_trusted();
+            if let Some(pid) = frontmost_non_self_pid() {
+                self.last_frontmost_pid = Some(pid);
+            }
+        }
         self.recompute_clips();
         self.ensure_visible_clip_images(tx.scale(), false);
         tx.haptic(Haptic::Selection);
@@ -491,7 +536,7 @@ impl SupremeCommanderState {
     /// Executes the primary action for the item at `index` in the active mode.
     pub fn activate_index(&mut self, index: usize, reveal_only: bool, tx: &mut Tx) {
         if self.mode == PanelMode::Clipboard {
-            self.recopy_clip_at(index, true, tx);
+            self.recopy_clip_at(index, ClipCopyBehavior::CopyAndPaste, tx);
             return;
         }
         let Some(item) = self.results.items.get(index).cloned() else {
@@ -520,9 +565,10 @@ impl SupremeCommanderState {
         }
     }
 
-    /// Recopies the clipboard entry (text or image) at `match_idx` into the system clipboard,
-    /// promotes it to #1, and either dismisses instantaneously (`dismiss_after = true`) or shows a toast.
-    pub fn recopy_clip_at(&mut self, match_idx: usize, dismiss_after: bool, tx: &mut Tx) {
+    /// Places the clipboard entry (text or image) at `match_idx` onto the system clipboard,
+    /// promotes it to #1, and either dismisses & pastes immediately (`CopyAndPaste`) or keeps the
+    /// panel open with a confirmation toast (`CopyOnly`).
+    pub fn recopy_clip_at(&mut self, match_idx: usize, behavior: ClipCopyBehavior, tx: &mut Tx) {
         let Some(&entry_idx) = self.clip_matches.get(match_idx) else {
             return;
         };
@@ -531,6 +577,17 @@ impl SupremeCommanderState {
         };
         let Some(payload) = self.clipboard_history.promote_by_id(id) else {
             return;
+        };
+        let before_change_count =
+            if behavior == ClipCopyBehavior::CopyAndPaste && self.live_paste {
+                pasteboard_change_count()
+            } else {
+                None
+            };
+        let target_pid = if behavior == ClipCopyBehavior::CopyAndPaste && self.live_paste {
+            frontmost_non_self_pid().or(self.last_frontmost_pid)
+        } else {
+            None
         };
         match payload {
             PromotedClip::Text(text) => {
@@ -547,8 +604,19 @@ impl SupremeCommanderState {
             }
         }
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
-        if dismiss_after {
+        if behavior == ClipCopyBehavior::CopyAndPaste {
             self.dismiss(tx);
+            #[cfg(test)]
+            {
+                self.paste_requests += 1;
+            }
+            if self.live_paste {
+                let handle = self.handle.clone();
+                let scheduled = schedule_paste_after_copy(before_change_count, target_pid, move || {
+                    handle.as_ref().is_some_and(AppHandle::is_visible)
+                });
+                self.accessibility_trusted = scheduled;
+            }
             return;
         }
         self.recompute_clips();
@@ -561,6 +629,19 @@ impl SupremeCommanderState {
             hide_at: None,
         };
         tx.wake_at(expires_at);
+    }
+
+    /// Prompts for macOS Accessibility permission and opens Privacy & Security → Accessibility.
+    pub fn open_accessibility_settings(&mut self, tx: &mut Tx) {
+        if self.live_paste {
+            let trusted = request_accessibility_permission(true);
+            self.accessibility_trusted = trusted;
+            if trusted {
+                return;
+            }
+        }
+        let _ = tx.open_url(ACCESSIBILITY_SETTINGS_URL);
+        self.dismiss(tx);
     }
 
     /// Deletes the currently selected entry from clipboard history.
@@ -590,7 +671,7 @@ impl SupremeCommanderState {
     /// Copies the currently selected item's useful text without closing.
     pub fn copy_selected(&mut self, tx: &mut Tx) {
         if self.mode == PanelMode::Clipboard {
-            self.recopy_clip_at(self.clip_selected, false, tx);
+            self.recopy_clip_at(self.clip_selected, ClipCopyBehavior::CopyOnly, tx);
             return;
         }
         let Some(item) = self.results.items.get(self.selected).cloned() else {
@@ -833,6 +914,11 @@ impl SupremeCommanderState {
         self.mode = PanelMode::Launcher;
         self.cmd_held = false;
         self.copy_toast = CopyToast::Idle;
+        if self.live_paste
+            && let Some(pid) = frontmost_non_self_pid()
+        {
+            self.last_frontmost_pid = Some(pid);
+        }
         let len = self.query.text.len();
         self.query.set_selection(0, len);
         self.query.focused = true;
@@ -848,6 +934,11 @@ impl SupremeCommanderState {
     /// Shows SupremeCommander opened directly into Clipboard History mode.
     pub fn summon_clipboard(&mut self, tx: &mut Tx) {
         self.cmd_held = false;
+        if self.live_paste
+            && let Some(pid) = frontmost_non_self_pid()
+        {
+            self.last_frontmost_pid = Some(pid);
+        }
         self.enter_clipboard_mode("", tx);
         self.apply_target_position(INITIAL_HEIGHT);
         if let Some(handle) = self.handle.as_ref() {

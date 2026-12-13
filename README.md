@@ -29,7 +29,7 @@ Once running from `/Applications/SupremeCommander.app`:
 - **Native GPU Liquid Glass UI**: Floating macOS `NSPanel` (`WindowOptions::launcher_panel`) with continuous squircle corners, `NSGlassEffectView` Liquid Glass (macOS 26+) / popover vibrancy, automatic Dark & Light mode, spring-animated content height (`fit_content_height`), centered default placement, and memorized drag position (`prefs.json`).
 - **Adaptive App Prediction & Instant Search**: Background-indexed `/Applications`, `/System/Applications`, Utilities, CoreServices (Finder), and `~/Applications` with real macOS Finder icons (`NSWorkspace`). Shows your **top 10 predicted apps** (`⌘1`–`⌘9`, `⌘0` for #10) with calibrated softmax likelihood percentages, inline probability bars, and signal explanations (`After <App>`, `Just used`, `Morning habit`, `Frequent`, `Open now`) powered by a local multi-signal predictor learning from passive macOS app switches (`NSWorkspaceDidActivateApplicationNotification`), Markov app-to-app transitions (`P(next | current)`), circadian time-of-day/weekday habits, exponential recency decay, and one-time Spotlight cold-start seeding (`kMDItemLastUsedDate` / `kMDItemUseCount`).
 - **On-the-Fly Calculator**: Zero-dependency recursive descent math engine evaluating on every keystroke — arithmetic, implicit multiplication (`2(3+4)`, `3pi`), percentages (`20% of 1450`, `150 + 20%`), currency (`$49.99 * 3 + 8.5%`), magnitude suffixes (`1.5k * 12`), radix literals (`0xff`, `0b1010`), factorials (`5!`), and trig/log/utility functions (`sqrt`, `sin`, `sind`, `log10`, `min`, `max`, `avg`, etc.).
-- **Clipboard History**: Lightweight local `NSPasteboard` history for **text and images** (up to 100 deduplicated entries, storing copied PNG/TIFF images locally and automatically skipping concealed/transient password-manager copies) with a split-pane inspector, live image thumbnails & full fitted image previews, hex color swatches, source-app metadata, instant filtering, and one-key recopy (`⌘⇧V`, the search-bar clipboard icon, or typing `cb` / `clip`).
+- **Clipboard History**: Lightweight local `NSPasteboard` history for **text and images** (up to 100 deduplicated entries, storing copied PNG/TIFF images locally and automatically skipping concealed/transient password-manager copies) with a split-pane inspector, live image thumbnails & full fitted image previews, hex color swatches, source-app metadata, instant filtering, and one-key instant copy-and-paste (`⌘⇧V`, the search-bar clipboard icon, or typing `cb` / `clip`). Instant auto-paste uses macOS Accessibility permission (prompted on first paste).
 - **Menu Bar & Global Hotkey**: Runs as a zero-Dock-clutter macOS accessory app (`NSStatusItem`) with **`⌘ Space`** (`cmd+space`) as the default global hotkey (falls back to `⌃ Space` if Spotlight or another launcher currently holds `⌘ Space`; override anytime with `--hotkey` or `SUPREMECOMMANDER_HOTKEY`).
 - **Automatic Updates**: Signed Sparkle 2 updates delivered through GitHub Releases.
 
@@ -40,10 +40,10 @@ Once running from `/Applications/SupremeCommander.app`:
 | `⌘ Space` (configurable) | Toggle SupremeCommander from anywhere |
 | `⌘ ⇧ V` (in-app) | Toggle Clipboard History view (or type `cb` / `clip`) |
 | `↑` / `↓`, `⌃P` / `⌃N`, `Tab` | Navigate results or clips |
-| `↩` | Launch app, copy math result, or instantaneously recopy clip & close |
-| `⌘ ↩` | Reveal app in Finder (or recopy clip without closing) |
-| `⌘ C` | Copy math answer, app path, or selected clip without closing |
-| `⌘ 1`–`⌘ 9`, `⌘ 0` | Quick-launch result 1–10 or recopy clip 1–10 |
+| `↩` | Launch app, copy math result, or copy clip to clipboard & paste immediately |
+| `⌘ ↩` | Reveal app in Finder (or copy clip without pasting/closing) |
+| `⌘ C` | Copy math answer, app path, or selected clip without pasting/closing |
+| `⌘ 1`–`⌘ 9`, `⌘ 0` | Quick-launch result 1–10 or copy & paste clip 1–10 immediately |
 | `⌘ ⌫` / `⌘ ⇧ ⌫` | Delete selected clip / clear clipboard history (in Clipboard view) |
 | `⌃ ⌘ C` | Reset memorized drag position back to screen center |
 | `⌘ K` | Clear search query |

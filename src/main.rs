@@ -280,6 +280,11 @@ fn main() {
     app = app.init(move || {
         let mut s = SupremeCommanderState::new(init_label, auto_hide, initial_prefs);
         s.handle = Some(init_handle);
+        s.live_paste = !headless;
+        if !headless {
+            s.accessibility_trusted = macos_observer::accessibility_trusted();
+            s.last_frontmost_pid = macos_observer::frontmost_non_self_pid();
+        }
         s
     });
 
@@ -551,6 +556,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
 
         assert!(rt.state.is_copied_showing());
+        assert_eq!(rt.state.paste_requests, 0);
     }
 
     #[test]
@@ -707,6 +713,7 @@ mod tests {
 
         assert_eq!(rt.shell_request, Some(Shell::Close));
         assert_eq!(rt.state.mode, state::PanelMode::Launcher);
+        assert_eq!(rt.state.paste_requests, 1);
         assert_eq!(
             mem.text().as_deref().map(String::as_str),
             Some("https://github.com/anomalyco/rune")
@@ -749,13 +756,22 @@ mod tests {
         rt.key(ev);
         rt.frame(1.0 / 60.0);
 
-        // ⌘C recopies without closing and shows the copied toast.
+        // ⌘C recopies without closing or pasting and shows the copied toast.
         let first_text = rt.state.clipboard_history.entries()[0].text.clone();
         rt.key(KeyEvent::from(Key::Command('c')));
         rt.frame(1.0 / 60.0);
         assert_eq!(mem.text().as_deref().map(String::as_str), Some(first_text.as_str()));
         assert!(rt.state.is_copied_showing());
         assert_eq!(rt.shell_request, None);
+        assert_eq!(rt.state.paste_requests, 0);
+
+        // ⌘↩ also copies without pasting or closing.
+        let mut cmd_ret = KeyEvent::from(Key::Enter);
+        cmd_ret.mods.cmd = true;
+        rt.key(cmd_ret);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.shell_request, None);
+        assert_eq!(rt.state.paste_requests, 0);
 
         // Delete top item with ⌘⌫.
         let before = rt.state.clipboard_history.len();
@@ -778,12 +794,13 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.mode, state::PanelMode::Clipboard);
 
-        // ⌘2 recopies the 2nd clip and closes instantaneously.
+        // ⌘2 copies the 2nd clip, closes, and immediately triggers paste.
         let second_text = rt.state.clipboard_history.entries()[1].text.clone();
         rt.key(KeyEvent::from(Key::Command('2')));
         rt.frame(1.0 / 60.0);
         assert_eq!(mem.text().as_deref().map(String::as_str), Some(second_text.as_str()));
         assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(rt.state.paste_requests, 1);
     }
 
     #[test]
@@ -806,6 +823,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
 
         assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(rt.state.paste_requests, 1);
         let copied_img = mem
             .content()
             .and_then(|c| c.image().cloned())
@@ -815,5 +833,31 @@ mod tests {
             rt.state.clipboard_history.entries()[0].kind,
             clipboard_history::ClipKind::Image
         );
+    }
+
+    #[test]
+    fn clipboard_shows_enable_auto_paste_pill_when_accessibility_untrusted() {
+        let mut rt = make_runtime("");
+        let mut ev = KeyEvent::from(Key::Command('v'));
+        ev.mods.shift = true;
+        rt.key(ev);
+        rt.frame(1.0 / 60.0);
+
+        // Clean by default when trusted.
+        assert!(rt.find("footer-accessibility-btn").is_none());
+
+        // Shows compact Accessibility button when untrusted.
+        rt.update(|s, _| {
+            s.accessibility_trusted = false;
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("footer-accessibility-btn").is_some());
+
+        // Clicking opens System Settings → Accessibility and dismisses panel.
+        rt.update(|s, tx| {
+            s.open_accessibility_settings(tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.shell_request, Some(Shell::Close));
     }
 }

@@ -13,7 +13,7 @@ use crate::clipboard_history::{
 use crate::icons;
 use crate::math::MathResult;
 use crate::provider::ResultKind;
-use crate::state::{SupremeCommanderState, PANEL_WIDTH, PanelMode};
+use crate::state::{ClipCopyBehavior, SupremeCommanderState, PANEL_WIDTH, PanelMode};
 use crate::theme::{self, Palette};
 use crate::updater::UpdateState;
 
@@ -281,7 +281,7 @@ fn handle_input_key(s: &mut SupremeCommanderState, ev: &KeyEvent, tx: &mut Tx) -
         }
         Key::Enter if ev.mods.cmd => {
             if s.mode == PanelMode::Clipboard {
-                s.recopy_clip_at(s.clip_selected, false, tx);
+                s.recopy_clip_at(s.clip_selected, ClipCopyBehavior::CopyOnly, tx);
             } else {
                 s.activate_index(s.selected, true, tx);
             }
@@ -698,7 +698,7 @@ fn build_clip_row(
         .motion(motion::SNAPPY)
         .on_press_tx(move |s: &mut SupremeCommanderState, tx: &mut Tx| {
             if s.clip_selected == match_idx {
-                s.recopy_clip_at(match_idx, true, tx);
+                s.recopy_clip_at(match_idx, ClipCopyBehavior::CopyAndPaste, tx);
             } else {
                 s.clip_selected = match_idx;
                 s.copy_toast = crate::state::CopyToast::Idle;
@@ -783,7 +783,7 @@ fn build_clip_preview(entry: &ClipEntry, s: &SupremeCommanderState, p: &Palette,
         row()
             .key("clip-copy-btn")
             .role("button")
-            .label("Copy clip to clipboard")
+            .label("Paste clip immediately")
             .hit()
             .h(24.0)
             .px(9.5)
@@ -796,10 +796,10 @@ fn build_clip_preview(entry: &ClipEntry, s: &SupremeCommanderState, p: &Palette,
             .center_y()
             .motion(motion::SNAPPY)
             .on_press_tx(|s: &mut SupremeCommanderState, tx: &mut Tx| {
-                s.recopy_clip_at(s.clip_selected, true, tx);
+                s.recopy_clip_at(s.clip_selected, ClipCopyBehavior::CopyAndPaste, tx);
             })
-            .child(icon(&icons::COPY, 11.5).color(p.accent))
-            .child(text("Copy").font(TextStyle::new(11.5, 600.0)).color(p.accent))
+            .child(text("Paste").font(TextStyle::new(11.5, 600.0)).color(p.accent))
+            .child(icon(&icons::RETURN, 11.0).color(p.accent))
     };
 
     let header = row()
@@ -897,7 +897,7 @@ fn build_clip_preview(entry: &ClipEntry, s: &SupremeCommanderState, p: &Palette,
 
         if was_trimmed {
             body = body.child(
-                text("Preview truncated — full clip will be copied")
+                text("Preview truncated — full clip will be copied & pasted")
                     .font(TextStyle::new(11.0, 460.0).italic())
                     .color(p.text_tertiary),
             );
@@ -1402,6 +1402,31 @@ fn build_footer(s: &SupremeCommanderState, p: &Palette, dark: bool, height: f32)
                     .font(TextStyle::new(11.0, 560.0))
                     .color(p.accent),
             )
+    } else if s.mode == PanelMode::Clipboard && !s.accessibility_trusted {
+        row()
+            .key("footer-accessibility-btn")
+            .role("button")
+            .label("Enable Accessibility permission for instant auto-paste")
+            .hit()
+            .h(20.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(6.0)
+            .continuous_corners()
+            .fill(p.accent_soft)
+            .border(1.0, p.accent_border)
+            .hover(p.row_hover)
+            .center_y()
+            .motion(motion::SNAPPY)
+            .on_press_tx(|s: &mut SupremeCommanderState, tx: &mut Tx| {
+                s.open_accessibility_settings(tx);
+            })
+            .child(el().size(5.5, 5.5).radius(2.75).fill(p.accent))
+            .child(
+                text("Enable auto-paste")
+                    .font(TextStyle::new(11.0, 560.0))
+                    .color(p.accent),
+            )
     } else if s.mode == PanelMode::Clipboard {
         let total = s.clipboard_history.len();
         let shown = s.clip_matches.len();
@@ -1439,8 +1464,8 @@ fn build_footer(s: &SupremeCommanderState, p: &Palette, dark: bool, height: f32)
             row()
                 .gap(12.0)
                 .center_y()
-                .child(hint_return(false, "Copy", p))
-                .child(hint_pair("⌘C", "Keep", p))
+                .child(hint_return(false, "Paste", p))
+                .child(hint_pair("⌘C", "Copy", p))
                 .child(hint_pair("⌘⌫", "Delete", p))
                 .child(hint_pair("Esc", "Back", p))
         }
