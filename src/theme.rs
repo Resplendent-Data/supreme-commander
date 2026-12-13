@@ -1,4 +1,4 @@
-//! Perceptual OKLCH color system for OpenCommand's Liquid Glass dark and light modes.
+//! Perceptual OKLCH color system for SupremeCommander's Liquid Glass dark and light modes.
 
 use rune::{Color, oklch, oklcha};
 

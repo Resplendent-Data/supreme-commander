@@ -1,0 +1,14 @@
+cask "supremecommander" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/Resplendent-Data/supreme-commander/releases/download/v#{version}/SupremeCommander.dmg"
+  name "SupremeCommander"
+  desc "Keyboard launcher, calculator and clipboard history"
+  homepage "https://github.com/Resplendent-Data/supreme-commander"
+
+  auto_updates true
+  depends_on macos: :sonoma
+
+  app "SupremeCommander.app"
+end

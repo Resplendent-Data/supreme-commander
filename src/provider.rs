@@ -1,4 +1,4 @@
-//! Extensible search provider pipeline for OpenCommand.
+//! Extensible search provider pipeline for SupremeCommander.
 //!
 //! Composes three ultra-fast built-in providers:
 //! 1. On-the-fly Math Evaluator (`crate::math`)

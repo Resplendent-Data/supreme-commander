@@ -1,8 +1,8 @@
-//! Adaptive multi-signal app prediction model for OpenCommand.
+//! Adaptive multi-signal app prediction model for SupremeCommander.
 //!
 //! Learns your application habits continuously from:
 //! 1. Passive macOS app switches (`NSWorkspaceDidActivateApplicationNotification`)
-//! 2. Explicit OpenCommand launches (higher learning weight)
+//! 2. Explicit SupremeCommander launches (higher learning weight)
 //! 3. One-time cold-start bootstrap from macOS Spotlight `kMDItemLastUsedDate` & `kMDItemUseCount`
 //!
 //! Combines four decayed signals at prediction time:
@@ -11,7 +11,7 @@
 //! - **Circadian time-of-day + weekday/weekend affinity** (smoothed 24-hour Gaussian kernel)
 //! - **Long-term baseline habit & currently-running workspace bonus**
 //!
-//! Stored locally in `~/Library/Application Support/OpenCommand/usage_model.json` and persisted off-thread.
+//! Stored locally in `~/Library/Application Support/SupremeCommander/usage_model.json` and persisted off-thread.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -41,7 +41,7 @@ pub struct TransitionEdge {
 pub struct AppStats {
     /// Total observed activations (explicit + passive).
     pub total_uses: f64,
-    /// Explicit OpenCommand launches.
+    /// Explicit SupremeCommander launches.
     #[serde(alias = "lumen_launches")]
     pub explicit_launches: u32,
     /// Last time this app was used (Unix seconds).
@@ -115,7 +115,7 @@ impl TimeBucket {
     }
 }
 
-/// Primary human-readable signal explaining why OpenCommand predicted an app.
+/// Primary human-readable signal explaining why SupremeCommander predicted an app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PredictReason {
     AfterFrontmost,
@@ -161,7 +161,7 @@ pub struct PredictContext {
     pub now_secs: u64,
     pub local_hour: usize,
     pub is_weekend: bool,
-    /// Canonical key of the macOS app currently in front (before Lumen opened).
+    /// Canonical key of the macOS app currently in front (before SupremeCommander opened).
     pub frontmost_app: Option<String>,
     /// Canonical keys of currently running regular user apps.
     pub running_apps: HashSet<String>,
@@ -191,9 +191,16 @@ pub struct AppPredictor {
 }
 
 impl AppPredictor {
-    /// Loads the persisted usage model (migrating legacy `Lumen` data if present).
+    /// Loads the persisted usage model (migrating legacy `OpenCommand` / `Lumen` data if present).
     pub fn load() -> Self {
-        for candidate in [model_path(), legacy_lumen_model_path()].into_iter().flatten() {
+        for candidate in [
+            model_path(),
+            legacy_opencommand_model_path(),
+            legacy_lumen_model_path(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if let Ok(bytes) = fs::read(&candidate)
                 && let Ok(mut model) = serde_json::from_slice::<Self>(&bytes)
             {
@@ -259,7 +266,7 @@ impl AppPredictor {
         self.save_async(false);
     }
 
-    /// Records an explicit launch triggered through OpenCommand (higher learning confidence).
+    /// Records an explicit launch triggered through SupremeCommander (higher learning confidence).
     pub fn record_explicit_launch(&mut self, app_key: &str) {
         let now = now_secs();
         self.record_event_at(app_key, now, 2.2, true);
@@ -682,6 +689,17 @@ fn local_utc_offset_secs() -> i64 {
 }
 
 fn model_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("SupremeCommander")
+            .join("usage_model.json"),
+    )
+}
+
+fn legacy_opencommand_model_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
         PathBuf::from(home)

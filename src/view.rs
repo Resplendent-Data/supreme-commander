@@ -1,4 +1,4 @@
-//! Declarative Rune UI for OpenCommand — macOS Liquid Glass command palette.
+//! Declarative Rune UI for SupremeCommander — macOS Liquid Glass command palette.
 
 use rune::tok::motion;
 use rune::{
@@ -13,7 +13,7 @@ use crate::clipboard_history::{
 use crate::icons;
 use crate::math::MathResult;
 use crate::provider::ResultKind;
-use crate::state::{OpenCommandState, PANEL_WIDTH, PanelMode};
+use crate::state::{SupremeCommanderState, PANEL_WIDTH, PanelMode};
 use crate::theme::{self, Palette};
 use crate::updater::UpdateState;
 
@@ -26,7 +26,7 @@ const CLIP_LIST_WIDTH: f32 = 282.0;
 const FOOTER_HEIGHT: f32 = 32.0;
 const MAX_PREVIEW_CHARS: usize = 4000;
 
-pub fn view(s: &OpenCommandState, cx: &mut Cx<OpenCommandState>) -> El {
+pub fn view(s: &SupremeCommanderState, cx: &mut Cx<SupremeCommanderState>) -> El {
     let dark = cx.system_dark();
     let p = theme::palette(dark);
 
@@ -37,11 +37,11 @@ pub fn view(s: &OpenCommandState, cx: &mut Cx<OpenCommandState>) -> El {
     };
     let footer = build_footer(s, &p);
 
-    let sheen = el().key("oc-sheen").w_full().h(1.0).fill(p.top_sheen);
+    let sheen = el().key("sc-sheen").w_full().h(1.0).fill(p.top_sheen);
 
     // Inner frosted container layered over native macOS NSGlassEffectView.
     let frost = col()
-        .key("oc-frost")
+        .key("sc-frost")
         .w_full()
         .radius(CORNER_RADIUS)
         .continuous_corners()
@@ -57,7 +57,7 @@ pub fn view(s: &OpenCommandState, cx: &mut Cx<OpenCommandState>) -> El {
 
     // Outer Liquid Glass host. No fixed/full height so `App::fit_content_height()` springs cleanly.
     col()
-        .key("oc-root")
+        .key("sc-root")
         .w(PANEL_WIDTH)
         .radius(CORNER_RADIUS)
         .continuous_corners()
@@ -70,7 +70,7 @@ fn hairline(color: Color) -> El {
     el().w_full().h(0.5).fill(color)
 }
 
-fn build_search_bar(s: &OpenCommandState, p: &Palette) -> El {
+fn build_search_bar(s: &SupremeCommanderState, p: &Palette) -> El {
     let has_query = !s.query.text.is_empty();
     let in_clipboard = s.mode == PanelMode::Clipboard;
 
@@ -121,12 +121,12 @@ fn build_search_bar(s: &OpenCommandState, p: &Palette) -> El {
         .color(p.text)
         .caret_color(p.accent)
         .placeholder(placeholder, p.placeholder)
-        .on_edit(|s: &mut OpenCommandState| &mut s.query)
+        .on_edit(|s: &mut SupremeCommanderState| &mut s.query)
         .on_input_key(handle_input_key)
-        .on_input_change(|s: &mut OpenCommandState, tx: &mut Tx| {
+        .on_input_change(|s: &mut SupremeCommanderState, tx: &mut Tx| {
             s.on_query_changed(tx);
         })
-        .on_submit(|s: &mut OpenCommandState, tx: &mut Tx| {
+        .on_submit(|s: &mut SupremeCommanderState, tx: &mut Tx| {
             let idx = if s.mode == PanelMode::Clipboard { s.clip_selected } else { s.selected };
             s.activate_index(idx, false, tx);
         });
@@ -144,7 +144,7 @@ fn build_search_bar(s: &OpenCommandState, p: &Palette) -> El {
                 .hover(p.clear_hover)
                 .center()
                 .motion(motion::SNAPPY)
-                .on_press_tx(|s: &mut OpenCommandState, tx: &mut Tx| s.clear_query(tx))
+                .on_press_tx(|s: &mut SupremeCommanderState, tx: &mut Tx| s.clear_query(tx))
                 .child(icon(&icons::CLOSE, 12.0).color(p.text_secondary)),
         );
     } else if !in_clipboard {
@@ -181,7 +181,7 @@ fn build_search_bar(s: &OpenCommandState, p: &Palette) -> El {
             .hover(p.row_hover)
             .center()
             .motion(motion::SNAPPY)
-            .on_press_tx(|s: &mut OpenCommandState, tx: &mut Tx| s.exit_clipboard_mode(tx))
+            .on_press_tx(|s: &mut SupremeCommanderState, tx: &mut Tx| s.exit_clipboard_mode(tx))
             .child(icon(&icons::BACK, 11.0).color(p.accent))
             .child(text("Apps").font(TextStyle::new(11.0, 560.0)).color(p.accent))
     } else {
@@ -197,7 +197,7 @@ fn build_search_bar(s: &OpenCommandState, p: &Palette) -> El {
             .hover(p.row_hover)
             .center()
             .motion(motion::SNAPPY)
-            .on_press_tx(|s: &mut OpenCommandState, tx: &mut Tx| s.enter_clipboard_mode("", tx))
+            .on_press_tx(|s: &mut SupremeCommanderState, tx: &mut Tx| s.enter_clipboard_mode("", tx))
             .child(icon(&icons::CLIPBOARD, 13.0).color(p.text_secondary))
     };
     trailing = trailing.child(clipboard_btn);
@@ -215,7 +215,7 @@ fn build_search_bar(s: &OpenCommandState, p: &Palette) -> El {
         .child(trailing)
 }
 
-fn handle_input_key(s: &mut OpenCommandState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+fn handle_input_key(s: &mut SupremeCommanderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Down => {
             s.move_selection(1, tx);
@@ -344,7 +344,7 @@ fn shortcut_label_for_index(index: usize) -> Option<&'static str> {
     }
 }
 
-fn build_results_body(s: &OpenCommandState, p: &Palette, dark: bool) -> El {
+fn build_results_body(s: &SupremeCommanderState, p: &Palette, dark: bool) -> El {
     let query_empty = s.query.text.trim().is_empty();
 
     if s.results.is_empty() {
@@ -421,7 +421,7 @@ fn build_clipboard_command_row(
     initial_filter: &str,
     index: usize,
     selected: bool,
-    s: &OpenCommandState,
+    s: &SupremeCommanderState,
     p: &Palette,
 ) -> El {
     let badge = el()
@@ -480,7 +480,7 @@ fn build_clipboard_command_row(
         .continuous_corners()
         .center_y()
         .motion(motion::SNAPPY)
-        .on_press_tx(move |s: &mut OpenCommandState, tx: &mut Tx| {
+        .on_press_tx(move |s: &mut SupremeCommanderState, tx: &mut Tx| {
             s.selected = index;
             s.activate_index(index, false, tx);
         })
@@ -503,7 +503,7 @@ fn build_clipboard_command_row(
     r
 }
 
-fn build_clipboard_body(s: &OpenCommandState, p: &Palette) -> El {
+fn build_clipboard_body(s: &SupremeCommanderState, p: &Palette) -> El {
     let entries = s.clipboard_history.entries();
     let now = now_secs();
 
@@ -595,7 +595,7 @@ fn build_clipboard_body(s: &OpenCommandState, p: &Palette) -> El {
         .child(right_pane)
 }
 
-fn clip_kind_indicator(entry: &ClipEntry, selected: bool, s: &OpenCommandState, p: &Palette) -> El {
+fn clip_kind_indicator(entry: &ClipEntry, selected: bool, s: &SupremeCommanderState, p: &Palette) -> El {
     if entry.kind == ClipKind::Image {
         if let Some(loaded) = s.clip_images.get(&entry.id).filter(|i| i.size().is_some()) {
             return el()
@@ -649,7 +649,7 @@ fn build_clip_row(
     entry: &ClipEntry,
     match_idx: usize,
     selected: bool,
-    s: &OpenCommandState,
+    s: &SupremeCommanderState,
     p: &Palette,
     now: u64,
 ) -> El {
@@ -684,7 +684,7 @@ fn build_clip_row(
         .continuous_corners()
         .center_y()
         .motion(motion::SNAPPY)
-        .on_press_tx(move |s: &mut OpenCommandState, tx: &mut Tx| {
+        .on_press_tx(move |s: &mut SupremeCommanderState, tx: &mut Tx| {
             if s.clip_selected == match_idx {
                 s.recopy_clip_at(match_idx, true, tx);
             } else {
@@ -715,7 +715,7 @@ fn build_clip_row(
     r
 }
 
-fn build_clip_preview(entry: &ClipEntry, s: &OpenCommandState, p: &Palette, now: u64) -> El {
+fn build_clip_preview(entry: &ClipEntry, s: &SupremeCommanderState, p: &Palette, now: u64) -> El {
     let copied = s.is_copied_showing();
 
     let kind_icon = match entry.kind {
@@ -783,7 +783,7 @@ fn build_clip_preview(entry: &ClipEntry, s: &OpenCommandState, p: &Palette, now:
             .hover(p.row_hover)
             .center_y()
             .motion(motion::SNAPPY)
-            .on_press_tx(|s: &mut OpenCommandState, tx: &mut Tx| {
+            .on_press_tx(|s: &mut SupremeCommanderState, tx: &mut Tx| {
                 s.recopy_clip_at(s.clip_selected, true, tx);
             })
             .child(icon(&icons::COPY, 11.5).color(p.accent))
@@ -981,7 +981,7 @@ fn build_math_hero(
     res: &MathResult,
     index: usize,
     selected: bool,
-    s: &OpenCommandState,
+    s: &SupremeCommanderState,
     p: &Palette,
 ) -> El {
     let copied = s.is_copied_showing();
@@ -1092,7 +1092,7 @@ fn build_math_hero(
         .continuous_corners()
         .center_y()
         .motion(motion::SNAPPY)
-        .on_press_tx(move |s: &mut OpenCommandState, tx: &mut Tx| {
+        .on_press_tx(move |s: &mut SupremeCommanderState, tx: &mut Tx| {
             s.selected = index;
             s.activate_index(index, false, tx);
         })
@@ -1117,7 +1117,7 @@ fn build_app_row(
     app_match: &AppMatch,
     index: usize,
     selected: bool,
-    s: &OpenCommandState,
+    s: &SupremeCommanderState,
     p: &Palette,
     dark: bool,
 ) -> El {
@@ -1218,7 +1218,7 @@ fn build_app_row(
         .continuous_corners()
         .center_y()
         .motion(motion::SNAPPY)
-        .on_press_tx(move |s: &mut OpenCommandState, tx: &mut Tx| {
+        .on_press_tx(move |s: &mut SupremeCommanderState, tx: &mut Tx| {
             s.selected = index;
             s.activate_index(index, false, tx);
         })
@@ -1335,7 +1335,7 @@ fn render_highlighted_name(
         .color(base_color)
 }
 
-fn build_footer(s: &OpenCommandState, p: &Palette) -> El {
+fn build_footer(s: &SupremeCommanderState, p: &Palette) -> El {
     let left_status = if let Some(toast) = s.toast_label() {
         row()
             .gap(6.0)
@@ -1361,7 +1361,7 @@ fn build_footer(s: &OpenCommandState, p: &Palette) -> El {
             .hover(p.row_hover)
             .center_y()
             .motion(motion::SNAPPY)
-            .on_press_tx(|s: &mut OpenCommandState, tx: &mut Tx| s.trigger_update_action(tx))
+            .on_press_tx(|s: &mut SupremeCommanderState, tx: &mut Tx| s.trigger_update_action(tx))
             .child(el().size(6.0, 6.0).radius(3.0).fill(p.success))
             .child(
                 text(format!("Update v{version} · Restart"))
@@ -1372,7 +1372,7 @@ fn build_footer(s: &OpenCommandState, p: &Palette) -> El {
         row()
             .key("footer-update-btn")
             .role("button")
-            .label(format!("Download OpenCommand v{version}"))
+            .label(format!("Download SupremeCommander v{version}"))
             .hit()
             .h(20.0)
             .px(8.0)
@@ -1384,7 +1384,7 @@ fn build_footer(s: &OpenCommandState, p: &Palette) -> El {
             .hover(p.row_hover)
             .center_y()
             .motion(motion::SNAPPY)
-            .on_press_tx(|s: &mut OpenCommandState, tx: &mut Tx| s.trigger_update_action(tx))
+            .on_press_tx(|s: &mut SupremeCommanderState, tx: &mut Tx| s.trigger_update_action(tx))
             .child(
                 text(format!("v{version} available"))
                     .font(TextStyle::new(11.0, 560.0))
@@ -1457,7 +1457,7 @@ fn build_footer(s: &OpenCommandState, p: &Palette) -> El {
     };
 
     row()
-        .key("oc-footer")
+        .key("sc-footer")
         .w_full()
         .h(FOOTER_HEIGHT)
         .px(16.0)

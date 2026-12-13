@@ -2,30 +2,32 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="OpenCommand"
-BUNDLE_ID="dev.opencommand.launcher"
+APP_NAME="SupremeCommander"
+BUNDLE_ID="dev.supremecommander.launcher"
 OUT_DIR="$ROOT/dist"
-TARGET=""
-SKIP_BUILD=0
 PACKAGE=0
+NOTARIZE=0
+export MACOSX_DEPLOYMENT_TARGET=14.0
+cd "$ROOT"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --target)
-            TARGET="${2:?missing target triple}"
-            shift 2
-            ;;
         --out-dir)
             OUT_DIR="${2:?missing out dir}"
             shift 2
             ;;
-        --skip-build)
-            SKIP_BUILD=1
+        --notarize)
+            NOTARIZE=1
+            PACKAGE=1
             shift
             ;;
         --package)
             PACKAGE=1
             shift
+            ;;
+        -*)
+            echo "Unknown argument: $1" >&2
+            exit 1
             ;;
         *)
             OUT_DIR="$1"
@@ -35,49 +37,44 @@ while [ $# -gt 0 ]; do
 done
 
 VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "$ROOT/Cargo.toml")"
-: "${VERSION:=0.1.0}"
-
-if [ -n "$TARGET" ]; then
-    BIN="$ROOT/target/$TARGET/release/opencommand"
-    case "$TARGET" in
-        aarch64-apple-darwin) ARCH_LABEL="arm64" ;;
-        x86_64-apple-darwin)  ARCH_LABEL="x86_64" ;;
-        *)                    ARCH_LABEL="$TARGET" ;;
-    esac
-else
-    BIN="$ROOT/target/release/opencommand"
-    case "$(uname -m)" in
-        arm64|aarch64) ARCH_LABEL="arm64" ;;
-        x86_64)        ARCH_LABEL="x86_64" ;;
-        *)             ARCH_LABEL="$(uname -m)" ;;
-    esac
-fi
-
-if [ "$SKIP_BUILD" -eq 0 ]; then
-    echo "Building $APP_NAME v$VERSION ($ARCH_LABEL)..."
-    if [ -n "$TARGET" ]; then
-        (cd "$ROOT" && cargo build --release --target "$TARGET")
-    else
-        (cd "$ROOT" && cargo build --release)
-    fi
-fi
-
-if [ ! -f "$BIN" ]; then
-    echo "error: release binary not found at $BIN" >&2
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Expected a stable Cargo version" >&2
     exit 1
 fi
+if (( NOTARIZE )); then
+    : "${APPLE_SIGNING_IDENTITY:?Developer ID Application required}"
+    : "${SPARKLE_PUBLIC_KEY:?Sparkle public key required}"
+    : "${NOTARY_PROFILE:?notarytool keychain profile required}"
+fi
+unset SPARKLE_DIR
+if [[ -n "${SPARKLE_PUBLIC_KEY:-}" ]]; then
+    if [[ ! "$SPARKLE_PUBLIC_KEY" =~ ^[a-zA-Z0-9+/]{43}=$ ]]; then
+        echo "Expected a base64 Sparkle Ed25519 public key" >&2
+        exit 1
+    fi
+    SPARKLE_DIR="$(./scripts/sparkle.sh)"
+    export SPARKLE_DIR
+else
+    echo "Local build: no SPARKLE_PUBLIC_KEY; using View Releases instead of automatic updates."
+fi
+echo "Building $APP_NAME v$VERSION (universal)..."
+cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+TEMP="$(mktemp -d)"
+trap 'rm -rf "$TEMP"' EXIT
 
 APP_DIR="$OUT_DIR/$APP_NAME.app"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-cp "$BIN" "$APP_DIR/Contents/MacOS/opencommand"
-chmod +x "$APP_DIR/Contents/MacOS/opencommand"
+lipo -create target/{aarch64,x86_64}-apple-darwin/release/supremecommander \
+    -output "$APP_DIR/Contents/MacOS/supremecommander"
+archs="$(lipo -archs "$APP_DIR/Contents/MacOS/supremecommander")"
+[[ "$archs" == "x86_64 arm64" || "$archs" == "arm64 x86_64" ]]
 
 # Generate native macOS AppIcon.icns from assets/AppIcon.png when available.
 ICON_PNG="$ROOT/assets/AppIcon.png"
 ICON_PLIST_ENTRY=""
 if [ -f "$ICON_PNG" ] && command -v sips >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
+    ICONSET_DIR="$TEMP/AppIcon.iconset"
     mkdir -p "$ICONSET_DIR"
     sips -s format png -z 16 16     "$ICON_PNG" --out "$ICONSET_DIR/icon_16x16.png"      >/dev/null
     sips -s format png -z 32 32     "$ICON_PNG" --out "$ICONSET_DIR/icon_16x16@2x.png"   >/dev/null
@@ -112,7 +109,6 @@ for tag, fname in mapping:
 with open(out, "wb") as f:
     f.write(b"icns" + struct.pack(">I", len(chunks) + 8) + chunks)
 PY
-    rm -rf "$(dirname "$ICONSET_DIR")"
     ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
     <string>AppIcon</string>"
 fi
@@ -127,7 +123,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key>
     <string>$APP_NAME</string>
     <key>CFBundleExecutable</key>
-    <string>opencommand</string>
+    <string>supremecommander</string>
     <key>CFBundleIdentifier</key>
     <string>$BUNDLE_ID</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -151,33 +147,63 @@ ${ICON_PLIST_ENTRY}
 </plist>
 EOF
 
-if command -v codesign >/dev/null 2>&1; then
-    if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-        echo "Signing $APP_DIR with Developer ID ($APPLE_SIGNING_IDENTITY)..."
-        codesign --force --deep --options runtime --timestamp \
-            --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR"
+sign() {
+    if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+        codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$1"
     else
-        echo "Ad-hoc signing $APP_DIR..."
-        codesign --force --deep --sign - "$APP_DIR"
+        codesign --force --sign - "$1"
     fi
+}
+
+if [[ -n "${SPARKLE_DIR:-}" ]]; then
+    PLIST="$APP_DIR/Contents/Info.plist"
+    plutil -insert SUFeedURL -string "https://github.com/Resplendent-Data/supreme-commander/releases/latest/download/appcast.xml" "$PLIST"
+    plutil -insert SUPublicEDKey -string "$SPARKLE_PUBLIC_KEY" "$PLIST"
+    plutil -insert SUEnableAutomaticChecks -bool YES "$PLIST"
+    plutil -insert SUAutomaticallyUpdate -bool YES "$PLIST"
+    plutil -insert SUScheduledCheckInterval -integer 21600 "$PLIST"
+    plutil -insert SUVerifyUpdateBeforeExtraction -bool YES "$PLIST"
+    plutil -insert SURequireSignedFeed -bool YES "$PLIST"
+    plutil -insert SUSignedFeedFailureExpirationInterval -integer 0 "$PLIST"
+
+    FRAMEWORK="$APP_DIR/Contents/Frameworks/Sparkle.framework"
+    mkdir -p "$APP_DIR/Contents/Frameworks"
+    ditto "$SPARKLE_DIR/Sparkle.framework" "$FRAMEWORK"
+    cp "$SPARKLE_DIR/LICENSE" "$APP_DIR/Contents/Resources/Sparkle-LICENSE.txt"
+    # This is a non-sandboxed app. Sparkle's optional XPC services aren't used.
+    rm -rf "$FRAMEWORK/XPCServices" "$FRAMEWORK/Versions/Current/XPCServices"
+    sign "$FRAMEWORK/Versions/Current/Autoupdate"
+    sign "$FRAMEWORK/Versions/Current/Updater.app"
+    sign "$FRAMEWORK"
+fi
+sign "$APP_DIR"
+codesign --verify --deep --strict --all-architectures "$APP_DIR"
+
+notarize() {
+    xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait \
+        --output-format plist > "$TEMP/result.plist"
+    if [[ "$(plutil -extract status raw "$TEMP/result.plist")" != Accepted ]]; then
+        plutil -p "$TEMP/result.plist" >&2
+        exit 1
+    fi
+    xcrun stapler staple "$2"
+    xcrun stapler validate "$2"
+}
+
+if (( NOTARIZE )); then
+    ditto -c -k --keepParent "$APP_DIR" "$TEMP/app.zip"
+    notarize "$TEMP/app.zip" "$APP_DIR"
+    spctl --assess --type execute --verbose "$APP_DIR"
 fi
 
 echo "Bundled: $APP_DIR"
 
 if [ "$PACKAGE" -eq 1 ]; then
-    ZIP_NAME="OpenCommand-v${VERSION}-macos-${ARCH_LABEL}.zip"
-    DMG_NAME="OpenCommand-v${VERSION}-macos-${ARCH_LABEL}.dmg"
-    ZIP_PATH="$OUT_DIR/$ZIP_NAME"
-    DMG_PATH="$OUT_DIR/$DMG_NAME"
-
-    rm -f "$ZIP_PATH" "$DMG_PATH"
-
-    echo "Creating auto-updater archive: $ZIP_PATH"
-    ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
-
+    DMG_PATH="$OUT_DIR/SupremeCommander.dmg"
     echo "Creating drag-to-Applications DMG: $DMG_PATH"
-    DMG_STAGE="$(mktemp -d)"
-    cp -R "$APP_DIR" "$DMG_STAGE/"
+    DMG_STAGE="$TEMP/dmg"
+    mkdir "$DMG_STAGE"
+    ditto "$APP_DIR" "$DMG_STAGE/$APP_NAME.app"
     ln -s /Applications "$DMG_STAGE/Applications"
     hdiutil create \
         -volname "$APP_NAME" \
@@ -185,13 +211,13 @@ if [ "$PACKAGE" -eq 1 ]; then
         -ov \
         -format UDZO \
         "$DMG_PATH" >/dev/null
-    rm -rf "$DMG_STAGE"
-
-    if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && command -v codesign >/dev/null 2>&1; then
+    if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
         codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
     fi
-
-    echo "Packaged:"
-    echo "  $ZIP_PATH"
-    echo "  $DMG_PATH"
+    if (( NOTARIZE )); then
+        notarize "$DMG_PATH" "$DMG_PATH"
+        spctl --assess --type open --context context:primary-signature --verbose "$DMG_PATH"
+    fi
+    (cd "$OUT_DIR" && shasum -a 256 SupremeCommander.dmg > SHA256SUMS.txt)
+    echo "Packaged: $DMG_PATH"
 fi

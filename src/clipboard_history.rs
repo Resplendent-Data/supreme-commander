@@ -1,7 +1,7 @@
-//! Local clipboard history store and smart content classifier for OpenCommand.
+//! Local clipboard history store and smart content classifier for SupremeCommander.
 //!
 //! Stores up to 100 deduplicated text, URL, color, code, and image clips locally in
-//! `~/Library/Application Support/OpenCommand/clipboard_history.json` (with copied PNG images
+//! `~/Library/Application Support/SupremeCommander/clipboard_history.json` (with copied PNG images
 //! stored individually under `clipboard_images/<hash>.png` so JSON stays tiny and fast).
 //! All disk writes and orphaned image deletions run off the UI thread.
 
@@ -157,10 +157,10 @@ pub struct ClipboardHistory {
 
 impl ClipboardHistory {
     pub fn load() -> Self {
-        let Some(path) = history_path() else {
-            return Self::default();
-        };
-        let Ok(bytes) = fs::read(path) else {
+        let bytes = history_path()
+            .and_then(|p| fs::read(p).ok())
+            .or_else(|| legacy_opencommand_history_path().and_then(|p| fs::read(p).ok()));
+        let Some(bytes) = bytes else {
             return Self::default();
         };
         let mut store: Self = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -302,7 +302,7 @@ impl ClipboardHistory {
         }
     }
 
-    /// Moves an existing entry (by id) to the top when the user recopies it from OpenCommand.
+    /// Moves an existing entry (by id) to the top when the user recopies it from SupremeCommander.
     pub fn promote_by_id(&mut self, id: u64) -> Option<PromotedClip> {
         let pos = self.entries.iter().position(|e| e.id == id)?;
         let mut entry = self.entries.remove(pos);
@@ -421,7 +421,7 @@ impl ClipboardHistory {
         let mut store = Self::default();
         let samples: [(&str, Option<&str>, u64); 6] = [
             (
-                "cargo build --release --manifest-path ~/dev/opencommand/Cargo.toml",
+                "cargo build --release --manifest-path ~/dev/supreme-commander/Cargo.toml",
                 Some("Ghostty"),
                 now.saturating_sub(42 * 60),
             ),
@@ -476,7 +476,7 @@ impl ClipboardHistory {
 
         store.push_at(
             "20% of 1450 = 290".to_owned(),
-            Some("OpenCommand".to_owned()),
+            Some("SupremeCommander".to_owned()),
             now.saturating_sub(10),
             false,
         );
@@ -484,7 +484,7 @@ impl ClipboardHistory {
     }
 }
 
-/// Persists validated PNG bytes into `~/Library/Application Support/OpenCommand/clipboard_images/`
+/// Persists validated PNG bytes into `~/Library/Application Support/SupremeCommander/clipboard_images/`
 /// on a background thread and returns lightweight metadata for the UI thread.
 pub fn persist_image_png(png: &[u8], width: u32, height: u32) -> Option<ClipImageMeta> {
     if png.is_empty() || png.len() > MAX_IMAGE_BYTES || width == 0 || height == 0 {
@@ -722,7 +722,18 @@ fn app_support_dir() -> Option<PathBuf> {
         PathBuf::from(home)
             .join("Library")
             .join("Application Support")
-            .join("OpenCommand"),
+            .join("SupremeCommander"),
+    )
+}
+
+fn legacy_opencommand_history_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("OpenCommand")
+            .join("clipboard_history.json"),
     )
 }
 

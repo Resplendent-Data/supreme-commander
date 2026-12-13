@@ -2,7 +2,7 @@
 //!
 //! Scans standard macOS application directories on a background thread and ranks
 //! matches using exact, prefix, acronym, word-boundary, substring, and subsequence
-//! fuzzy scoring paired with OpenCommand's adaptive app usage predictor.
+//! fuzzy scoring paired with SupremeCommander's adaptive app usage predictor.
 
 use std::collections::HashSet;
 use std::fs;

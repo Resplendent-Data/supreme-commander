@@ -2,179 +2,102 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*.*.*"
+    tags: ["v*.*.*"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag to publish (defaults to Cargo.toml version, e.g. v0.1.0)"
-        required: false
-        type: string
 
 permissions:
   contents: write
 
-env:
-  CARGO_TERM_COLOR: always
-  MACOSX_DEPLOYMENT_TARGET: "14.0"
+concurrency: macos-release
 
 jobs:
-  build:
-    name: Build macOS (${{ matrix.arch }})
+  release:
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
+    env:
+      SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+      NOTARY_PROFILE: supremecommander
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain & target
+      - name: Validate version and release ref
         run: |
-          rustup show
-          rustup target add ${{ matrix.target }}
+          VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF" != "refs/tags/v$VERSION" ]]; then
+            echo "::error::Select or push the tag v$VERSION matching Cargo.toml"
+            exit 1
+          fi
+          echo "TAG=v$VERSION" >> "$GITHUB_ENV"
+          : "${SPARKLE_PUBLIC_KEY:?Missing Sparkle public key}"
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
+      - name: Install Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
 
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Import Apple Developer ID certificate (optional)
+      - name: Configure Developer ID and notarization
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-        run: |
-          if [ -z "${APPLE_CERTIFICATE_P12:-}" ]; then
-            echo "No APPLE_CERTIFICATE_P12 secret set; using ad-hoc codesigning."
-            exit 0
-          fi
-          KC_PASS="${KEYCHAIN_PASSWORD:-opencommand-ci-keychain}"
-          KEYCHAIN_PATH="$RUNNER_TEMP/opencommand-signing.keychain-db"
-          CERT_PATH="$RUNNER_TEMP/certificate.p12"
-          echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KC_PASS" "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/ { print $2; exit }')"
-          if [ -z "$IDENTITY" ]; then
-            echo "error: no Developer ID Application identity found in certificate" >&2
-            exit 1
-          fi
-          echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
-          echo "SIGNING_KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
-
-      - name: Bundle OpenCommand.app, DMG, and auto-updater ZIP
-        run: ./scripts/bundle-macos.sh --target ${{ matrix.target }} --skip-build --package
-
-      - name: Notarize and staple with Apple (optional)
-        env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          if [ -z "${APPLE_SIGNING_IDENTITY:-}" ] || [ -z "${APPLE_ID:-}" ]; then
-            echo "Apple notarization secrets not configured; skipping notarization."
-            exit 0
-          fi
-          VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
-          ZIP_PATH="dist/OpenCommand-v${VERSION}-macos-${{ matrix.arch }}.zip"
-          DMG_PATH="dist/OpenCommand-v${VERSION}-macos-${{ matrix.arch }}.dmg"
+          : "${APPLE_CERTIFICATE_P12:?Missing Developer ID Application certificate}"
+          : "${APPLE_CERTIFICATE_PASSWORD:?}" "${APPLE_ID:?}" "${APPLE_APP_PASSWORD:?}" "${APPLE_TEAM_ID:?}"
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          PASSWORD="$(openssl rand -hex 32)"
+          security create-keychain -p "$PASSWORD" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$PASSWORD" "$KC"
+          security list-keychains -d user -s "$KC"
+          security default-keychain -d user -s "$KC"
+          printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/app.p12"
+          security import "$RUNNER_TEMP/app.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -k "$PASSWORD" "$KC"
+          IDENTITY="$(security find-identity -v -p codesigning "$KC" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+          [[ "$IDENTITY" == "Developer ID Application: "*"($APPLE_TEAM_ID)" ]]
+          echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          xcrun notarytool store-credentials "$NOTARY_PROFILE" --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID"
 
-          xcrun notarytool submit "$ZIP_PATH" \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_APP_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait
+      - name: Sign, notarize and verify the universal app and disk image
+        run: ./scripts/bundle-macos.sh --notarize
 
-          xcrun stapler staple "dist/OpenCommand.app"
-          rm -f "$ZIP_PATH"
-          ditto -c -k --sequesterRsrc --keepParent "dist/OpenCommand.app" "$ZIP_PATH"
-
-          xcrun notarytool submit "$DMG_PATH" \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_APP_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait
-          xcrun stapler staple "$DMG_PATH"
-
-      - name: Clean up signing keychain
-        if: always() && env.SIGNING_KEYCHAIN_PATH != ''
+      - name: Remove temporary signing keychain
+        if: always()
         run: |
-          security delete-keychain "$SIGNING_KEYCHAIN_PATH" || true
-          rm -f "$RUNNER_TEMP/certificate.p12"
+          rm -f "$RUNNER_TEMP/app.p12"
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
 
-      - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: opencommand-macos-${{ matrix.arch }}
-          path: |
-            dist/*.dmg
-            dist/*.zip
-
-  publish:
-    name: Publish GitHub Release
-    needs: build
-    runs-on: macos-15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
-        run: |
-          shasum -a 256 *.zip *.dmg > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Resolve release tag
-        id: tag
+      - name: Generate release notes
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-          else
-            VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
-            TAG="v${VERSION}"
-          fi
-          echo "name=$TAG" >> "$GITHUB_OUTPUT"
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" --jq .body > dist/notes.md
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.tag.outputs.name }}
-          name: OpenCommand ${{ steps.tag.outputs.name }}
-          generate_release_notes: true
-          body: |
-            ### Quick Install (macOS)
+      - name: Sign and verify Sparkle feed and generate pinned cask
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: ./scripts/prepare-release.sh "$TAG"
 
-            ```sh
-            curl -fsSL https://raw.githubusercontent.com/Resplendent-Data/opencommand/main/scripts/install.sh | sh
-            ```
+      - name: Publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo '[Download for Mac](https://github.com/Resplendent-Data/supreme-commander/releases/download/'"$TAG"'/SupremeCommander.dmg) · macOS 14+ · Apple silicon and Intel' > dist/release.md
+          echo >> dist/release.md
+          cat dist/notes.md >> dist/release.md
+          gh release create "$TAG" --verify-tag --latest --title "SupremeCommander $TAG" \
+            --notes-file dist/release.md dist/SupremeCommander.dmg dist/appcast.xml dist/SHA256SUMS.txt
 
-            Or download the `.dmg` for your Mac (`arm64` for Apple Silicon, `x86_64` for Intel) and drag **OpenCommand** to **Applications**.
-            Once installed as `OpenCommand.app`, OpenCommand checks for updates automatically and lets you update & restart in one click from the menu bar or footer.
-          files: |
-            release-assets/*.dmg
-            release-assets/*.zip
-            release-assets/SHA256SUMS.txt
+      - name: Update the Homebrew tap on main
+        run: |
+          git fetch origin main
+          git switch --detach FETCH_HEAD
+          mkdir -p Casks
+          cp dist/supremecommander.rb Casks/supremecommander.rb
+          git add Casks/supremecommander.rb
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Update SupremeCommander Homebrew cask to $TAG"
+          git push origin HEAD:main

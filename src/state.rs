@@ -1,4 +1,4 @@
-//! Application state, placement memory, predictor context, and interaction commands for OpenCommand.
+//! Application state, placement memory, predictor context, and interaction commands for SupremeCommander.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use crate::macos_observer::{
 use crate::predictor::{AppPredictor, PredictContext, canonical_key};
 use crate::prefs::{Prefs, RelativePosition};
 use crate::provider::{QueryOutput, ResultKind, evaluate_query};
-use crate::updater::{UpdateState, apply_staged_update};
+use crate::updater::UpdateState;
 
 pub const PANEL_WIDTH: f32 = 660.0;
 /// Natural height of the 10-app list used to dead-center the panel cleanly on screen.
@@ -32,7 +32,7 @@ const DRAG_SAVE_DEBOUNCE_SECS: f64 = 0.35;
 /// is ignored so OS-clamped moves never overwrite the user's memorized position.
 const SCREEN_CHANGE_GRACE_SECS: f64 = 1.2;
 
-/// Active view mode inside the OpenCommand panel.
+/// Active view mode inside the SupremeCommander panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelMode {
     Launcher,
@@ -46,7 +46,7 @@ pub enum CopyToast {
     Showing { label: String, expires_at: f64, hide_at: Option<f64> },
 }
 
-pub struct OpenCommandState {
+pub struct SupremeCommanderState {
     pub mode: PanelMode,
     pub query: TextEdit,
     pub apps: Vec<AppEntry>,
@@ -65,13 +65,13 @@ pub struct OpenCommandState {
     pub cmd_held: bool,
     pub hotkey_label: String,
     pub copy_toast: CopyToast,
-    /// Background auto-updater state (idle, checking, downloading, ready to restart).
+    /// Latest update reminder from Sparkle.
     pub update_state: UpdateState,
     pub cache: Option<ImageCache>,
     pub icons: HashMap<PathBuf, Image>,
     /// Lazily decoded thumbnails/previews for `ClipKind::Image` entries, keyed by `ClipEntry::id`.
     pub clip_images: HashMap<u64, Image>,
-    pub handle: Option<AppHandle<OpenCommandState>>,
+    pub handle: Option<AppHandle<SupremeCommanderState>>,
     pub window: Option<WindowHandle>,
     /// Persisted user preferences (per-display relative window placement).
     pub prefs: Prefs,
@@ -91,7 +91,7 @@ pub struct OpenCommandState {
     pub auto_hide_on_blur: bool,
 }
 
-impl OpenCommandState {
+impl SupremeCommanderState {
     pub fn new(hotkey_label: String, auto_hide_on_blur: bool, prefs: Prefs) -> Self {
         let mut query = TextEdit::new("");
         query.focused = true;
@@ -617,7 +617,7 @@ impl OpenCommandState {
 
     pub fn copy_math_result(&mut self, raw: &str, dismiss_after: bool, tx: &mut Tx) {
         tx.copy(raw.to_owned());
-        self.clipboard_history.push(raw.to_owned(), Some("OpenCommand".to_owned()));
+        self.clipboard_history.push(raw.to_owned(), Some("SupremeCommander".to_owned()));
         self.recompute_clips();
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
         let now = tx.clock();
@@ -814,7 +814,7 @@ impl OpenCommandState {
         false
     }
 
-    /// Shows OpenCommand at the memorized drag position (or dead center of screen if never dragged).
+    /// Shows SupremeCommander at the memorized drag position (or dead center of screen if never dragged).
     pub fn summon(&mut self, tx: &mut Tx) {
         self.mode = PanelMode::Launcher;
         self.cmd_held = false;
@@ -831,7 +831,7 @@ impl OpenCommandState {
         }
     }
 
-    /// Shows OpenCommand opened directly into Clipboard History mode.
+    /// Shows SupremeCommander opened directly into Clipboard History mode.
     pub fn summon_clipboard(&mut self, tx: &mut Tx) {
         self.cmd_held = false;
         self.enter_clipboard_mode("", tx);
@@ -896,22 +896,12 @@ impl OpenCommandState {
         }
     }
 
-    /// Installs a downloaded update (restarting OpenCommand) or opens the GitHub Release page.
+    /// Let Sparkle bring its window forward or restart with a staged update.
     pub fn trigger_update_action(&mut self, tx: &mut Tx) {
-        match self.update_state.clone() {
-            UpdateState::Ready { staged_app, release_url, .. } => {
-                if apply_staged_update(&staged_app).is_ok() {
-                    tx.quit();
-                } else {
-                    let _ = tx.open_url(&release_url);
-                    self.dismiss(tx);
-                }
-            }
-            UpdateState::Available { release_url, .. } => {
-                let _ = tx.open_url(&release_url);
-                self.dismiss(tx);
-            }
-            _ => {}
-        }
+        self.dismiss(tx);
+        #[cfg(sparkle)]
+        crate::updater::check();
+        #[cfg(not(sparkle))]
+        let _ = tx.open_url("https://github.com/Resplendent-Data/supreme-commander/releases/latest");
     }
 }

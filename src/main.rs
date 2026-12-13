@@ -28,10 +28,10 @@ use crate::clipboard_history::ClipboardHistory;
 use crate::macos_observer::{MacAppObserver, MacClipboardMonitor, snapshot_workspace};
 use crate::predictor::{AppPredictor, fetch_spotlight_cold_start};
 use crate::prefs::Prefs;
-use crate::state::{INITIAL_HEIGHT, OpenCommandState, PANEL_WIDTH};
-use crate::updater::{BackgroundUpdater, UpdateState};
+use crate::state::{INITIAL_HEIGHT, SupremeCommanderState, PANEL_WIDTH};
+use crate::updater::UpdateState;
 
-const APP_ID: &str = "dev.opencommand.launcher";
+const APP_ID: &str = "dev.supremecommander.launcher";
 const DEFAULT_HOTKEY: &str = "cmd+space";
 const FALLBACK_HOTKEY: &str = "ctrl+space";
 
@@ -44,7 +44,7 @@ struct CliConfig {
 
 fn parse_cli() -> CliConfig {
     let mut hotkey =
-        std::env::var("OPENCOMMAND_HOTKEY").unwrap_or_else(|_| DEFAULT_HOTKEY.to_owned());
+        std::env::var("SUPREMECOMMANDER_HOTKEY").unwrap_or_else(|_| DEFAULT_HOTKEY.to_owned());
     let mut start_hidden = false;
     let mut auto_hide_on_blur = true;
     let mut rune_args = Vec::new();
@@ -96,7 +96,7 @@ struct TrayMenuState {
 
 fn build_tray_menu(menu: &TrayMenuState) -> Vec<TrayItem> {
     vec![
-        TrayItem::action("toggle", format!("Toggle OpenCommand ({})", menu.hotkey_label)),
+        TrayItem::action("toggle", format!("Toggle SupremeCommander ({})", menu.hotkey_label)),
         TrayItem::action("clipboard", "Clipboard History"),
         TrayItem::action("center", "Center on Screen"),
         TrayItem::action("rescan", "Rescan Applications"),
@@ -106,7 +106,7 @@ fn build_tray_menu(menu: &TrayMenuState) -> Vec<TrayItem> {
         TrayItem::check("login", "Launch at Login", menu.login_enabled)
             .enabled(menu.login_supported),
         TrayItem::Separator,
-        TrayItem::action("quit", "Quit OpenCommand"),
+        TrayItem::action("quit", "Quit SupremeCommander"),
     ]
 }
 
@@ -127,7 +127,7 @@ fn refresh_tray_menu(
     }
 }
 
-fn spawn_app_scan(handle: AppHandle<OpenCommandState>) {
+fn spawn_app_scan(handle: AppHandle<SupremeCommanderState>) {
     std::thread::spawn(move || {
         let apps = scan_macos_apps();
         let predictor = AppPredictor::load();
@@ -158,7 +158,7 @@ fn spawn_app_scan(handle: AppHandle<OpenCommandState>) {
     });
 }
 
-fn on_app_key(s: &mut OpenCommandState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+fn on_app_key(s: &mut SupremeCommanderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         Key::Escape => {
             if s.mode == state::PanelMode::Clipboard {
@@ -198,7 +198,7 @@ fn main() {
     let initial_label = hotkey_label.clone();
     let auto_hide = cfg.auto_hide_on_blur && !headless;
 
-    let spec = AppSpec::<OpenCommandState> {
+    let spec = AppSpec::<SupremeCommanderState> {
         setup: Some(|s, waker| {
             s.init_icon_cache(waker);
         }),
@@ -228,9 +228,9 @@ fn main() {
             ("empty", |s| s.load_scene_fixture("xyzzy", 0, false)),
         ],
         ..AppSpec::new(
-            "OpenCommand",
+            "SupremeCommander",
             (PANEL_WIDTH, INITIAL_HEIGHT),
-            || OpenCommandState::new("⌘ Space".to_owned(), true, Prefs::default()),
+            || SupremeCommanderState::new("⌘ Space".to_owned(), true, Prefs::default()),
             view::view,
         )
     };
@@ -238,7 +238,6 @@ fn main() {
     let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
     let observer_slot: Rc<RefCell<Option<MacAppObserver>>> = Rc::new(RefCell::new(None));
     let clipboard_slot: Rc<RefCell<Option<MacClipboardMonitor>>> = Rc::new(RefCell::new(None));
-    let updater_slot: Rc<RefCell<Option<BackgroundUpdater>>> = Rc::new(RefCell::new(None));
 
     let mut app = App::new(spec)
         .args(cfg.rune_args)
@@ -274,7 +273,7 @@ fn main() {
     let init_handle = handle.clone();
     let init_label = initial_label.clone();
     app = app.init(move || {
-        let mut s = OpenCommandState::new(init_label, auto_hide, initial_prefs);
+        let mut s = SupremeCommanderState::new(init_label, auto_hide, initial_prefs);
         s.handle = Some(init_handle);
         s
     });
@@ -286,7 +285,6 @@ fn main() {
         let ready_tray = tray_slot.clone();
         let ready_observer = observer_slot.clone();
         let ready_clipboard = clipboard_slot.clone();
-        let ready_updater = updater_slot.clone();
         let start_hidden = cfg.start_hidden;
         let requested_hotkey = cfg.hotkey.clone();
         let requested_label = hotkey_label.clone();
@@ -313,11 +311,11 @@ fn main() {
                     .and_then(|sc| ready_handle.shortcut_owner(&sc));
                 if let Some(who) = owner {
                     eprintln!(
-                        "opencommand: {requested_hotkey} is currently held by {who}; falling back to {FALLBACK_HOTKEY}"
+                        "supremecommander: {requested_hotkey} is currently held by {who}; falling back to {FALLBACK_HOTKEY}"
                     );
                 } else {
                     eprintln!(
-                        "opencommand: could not bind {requested_hotkey} ({:?}); falling back to {FALLBACK_HOTKEY}",
+                        "supremecommander: could not bind {requested_hotkey} ({:?}); falling back to {FALLBACK_HOTKEY}",
                         errors[0]
                     );
                 }
@@ -331,7 +329,7 @@ fn main() {
                         s.hotkey_label = lbl;
                         tx.instant();
                     });
-                    eprintln!("opencommand: bound fallback hotkey {FALLBACK_HOTKEY} ({active_label})");
+                    eprintln!("supremecommander: bound fallback hotkey {FALLBACK_HOTKEY} ({active_label})");
                 }
             }
 
@@ -383,8 +381,8 @@ fn main() {
                 let guard = menu_state.lock().expect("menu state lock");
                 build_tray_menu(&guard)
             };
-            let tray_spec = TraySpec::new(APP_ID, "OpenCommand", icons::macos_tray_icon())
-                .tooltip(format!("OpenCommand — {active_label} to search"))
+            let tray_spec = TraySpec::new(APP_ID, "SupremeCommander", icons::macos_tray_icon())
+                .tooltip(format!("SupremeCommander — {active_label} to search"))
                 .menu(initial_items);
 
             if let Ok(tray) = Tray::new(tray_spec, move |event| match event {
@@ -399,31 +397,7 @@ fn main() {
                         s.summon(tx);
                     }),
                     "rescan" => spawn_app_scan(tray_handle.clone()),
-                    "update" => {
-                        let current = menu_for_cb
-                            .lock()
-                            .map(|g| g.update_state.clone())
-                            .unwrap_or(UpdateState::Idle);
-                        match current {
-                            UpdateState::Ready { .. } | UpdateState::Available { .. } => {
-                                tray_handle.update(|s, tx| s.trigger_update_action(tx));
-                            }
-                            _ => {
-                                let upd_handle = tray_handle.clone();
-                                let upd_tray = tray_for_cb.clone();
-                                let upd_menu = menu_for_cb.clone();
-                                updater::spawn_manual_check(move |new_state| {
-                                    if let Ok(mut g) = upd_menu.lock() {
-                                        g.update_state = new_state.clone();
-                                    }
-                                    refresh_tray_menu(&upd_tray, &upd_menu);
-                                    upd_handle.update(move |s, _| {
-                                        s.update_state = new_state;
-                                    });
-                                });
-                            }
-                        }
-                    }
+                    "update" => tray_handle.update(|s, tx| s.trigger_update_action(tx)),
                     "login" => {
                         let tray_ref = tray_for_cb.clone();
                         let menu_ref = menu_for_cb.clone();
@@ -469,20 +443,17 @@ fn main() {
                 });
             }
 
-            // Start periodic background auto-update checks against GitHub Releases.
-            let upd_handle = ready_handle.clone();
-            let upd_tray = ready_tray.clone();
-            let upd_menu = menu_state.clone();
-            if let Some(bg_updater) = BackgroundUpdater::start(move |new_state| {
-                if let Ok(mut g) = upd_menu.lock() {
-                    g.update_state = new_state.clone();
-                }
-                refresh_tray_menu(&upd_tray, &upd_menu);
-                upd_handle.update(move |s, _| {
-                    s.update_state = new_state;
+            #[cfg(sparkle)]
+            {
+                let upd_handle = ready_handle.clone();
+                let upd_tray = ready_tray.clone();
+                updater::start(move |new_state| {
+                    if let Ok(mut g) = menu_state.lock() {
+                        g.update_state = new_state.clone();
+                    }
+                    refresh_tray_menu(&upd_tray, &menu_state);
+                    upd_handle.update(move |s, _| s.update_state = new_state);
                 });
-            }) {
-                *ready_updater.borrow_mut() = Some(bg_updater);
             }
 
             // Index macOS apps + usage model off the UI thread.
@@ -496,7 +467,6 @@ fn main() {
     }
 
     app.run();
-    drop(updater_slot.borrow_mut().take());
     drop(clipboard_slot.borrow_mut().take());
     drop(observer_slot.borrow_mut().take());
     if let Ok(mut slot) = tray_slot.lock() {
@@ -509,8 +479,8 @@ mod tests {
     use super::*;
     use rune::{Env, PathAction, Runtime, Shell, WindowPlacement};
 
-    fn make_runtime(query: &str) -> Runtime<OpenCommandState> {
-        let mut state = OpenCommandState::new("⌘ Space".to_owned(), true, Prefs::default());
+    fn make_runtime(query: &str) -> Runtime<SupremeCommanderState> {
+        let mut state = SupremeCommanderState::new("⌘ Space".to_owned(), true, Prefs::default());
         state.load_scene_fixture(query, 0, false);
         let mut rt = Runtime::new(
             state,
@@ -612,7 +582,7 @@ mod tests {
         });
         assert!(rt.state.prefs.default_position.is_none());
 
-        // User drags OpenCommand slightly above center on the external monitor:
+        // User drags SupremeCommander slightly above center on the external monitor:
         // logical (1512 + 950 = 2462, 25 + 222 = 247) => physical (4924, 494) at 2x.
         let dragged = WindowPlacement {
             position: (4924, 494),

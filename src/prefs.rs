@@ -1,11 +1,11 @@
-//! Persistent user preferences for OpenCommand (display-relative window placement).
+//! Persistent user preferences for SupremeCommander (display-relative window placement).
 //!
 //! Positions are stored as normalized fractions `(rx, ry) ∈ [0.0, 1.0]` within a display's usable
 //! work area (`NSScreen.visibleFrame`), both per hardware display and as a shared fallback. That
-//! keeps OpenCommand in the exact same relative spot when switching or unplugging monitors and
+//! keeps SupremeCommander in the exact same relative spot when switching or unplugging monitors and
 //! makes off-screen or corner-clamped placement mathematically impossible.
 //!
-//! Stored in `~/Library/Application Support/OpenCommand/prefs.json`.
+//! Stored in `~/Library/Application Support/SupremeCommander/prefs.json`.
 //! All saves run off the UI thread using atomic rename writes.
 
 use std::collections::HashMap;
@@ -81,7 +81,8 @@ impl Prefs {
     pub fn load() -> Self {
         let bytes = prefs_path()
             .and_then(|p| fs::read(p).ok())
-            .or_else(|| legacy_prefs_path().and_then(|p| fs::read(p).ok()));
+            .or_else(|| legacy_opencommand_prefs_path().and_then(|p| fs::read(p).ok()))
+            .or_else(|| legacy_lumen_prefs_path().and_then(|p| fs::read(p).ok()));
         let Some(bytes) = bytes else {
             return Self::default();
         };
@@ -109,7 +110,7 @@ impl Prefs {
     }
 
     /// Saves a dragged relative position for `display_key` and updates the shared fallback so
-    /// unplugging a monitor keeps OpenCommand in the exact same relative spot on the new screen.
+    /// unplugging a monitor keeps SupremeCommander in the exact same relative spot on the new screen.
     pub fn set_display_position(&mut self, display_key: Option<&str>, rel: RelativePosition) {
         let Some(clean) = RelativePosition::new(rel.rx, rel.ry) else {
             return;
@@ -161,12 +162,23 @@ fn prefs_path() -> Option<PathBuf> {
         PathBuf::from(home)
             .join("Library")
             .join("Application Support")
+            .join("SupremeCommander")
+            .join("prefs.json"),
+    )
+}
+
+fn legacy_opencommand_prefs_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
             .join("OpenCommand")
             .join("prefs.json"),
     )
 }
 
-fn legacy_prefs_path() -> Option<PathBuf> {
+fn legacy_lumen_prefs_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
         PathBuf::from(home)
@@ -186,7 +198,7 @@ mod tests {
         let panel = (660.0_f32, 526.0_f32);
         // External 2560x1440 monitor placed to the right of the MacBook.
         let external = ((1512.0, 25.0), (2560.0_f32, 1415.0_f32));
-        // User drags OpenCommand horizontally centered, ~25% down on external monitor.
+        // User drags SupremeCommander horizontally centered, ~25% down on external monitor.
         let dragged = (1512.0 + 950.0, 25.0 + 222.0);
         let rel = RelativePosition::from_logical_in_work_area(dragged, external, panel);
         assert!((rel.rx - 0.5).abs() < 0.01);

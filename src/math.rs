@@ -1,4 +1,4 @@
-//! Zero-dependency on-the-fly math evaluator for OpenCommand.
+//! Zero-dependency on-the-fly math evaluator for SupremeCommander.
 //!
 //! Designed for Spotlight-style instant evaluation on every keystroke:
 //! - Standard arithmetic (`+`, `-`, `*`, `/`, `%`, `^`, `**`, unary `-`/`+`, `!`)

@@ -1,7 +1,7 @@
 //! Zero-permission macOS workspace & pasteboard observers via `NSWorkspace` and `NSPasteboard`.
 //!
 //! - `MacAppObserver` subscribes to `NSWorkspaceDidActivateApplicationNotification` and snapshots
-//!   currently running regular applications on startup so OpenCommand's predictor continuously learns
+//!   currently running regular applications on startup so SupremeCommander's predictor continuously learns
 //!   real app usage with 0% idle CPU and without requiring Accessibility or Screen Recording permissions.
 //! - `MacClipboardMonitor` watches `NSPasteboard.generalPasteboard.changeCount` on a lightweight
 //!   background thread, skipping concealed/transient password-manager entries.
@@ -334,7 +334,7 @@ mod platform {
             let thread_stop = stop.clone();
 
             let thread = std::thread::Builder::new()
-                .name("opencommand-clipboard".to_owned())
+                .name("supremecommander-clipboard".to_owned())
                 .spawn(move || {
                     let mut last_change_count: Option<isize> = None;
                     let mut initial_poll = true;

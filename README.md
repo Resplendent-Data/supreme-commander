@@ -1,31 +1,28 @@
-# OpenCommand
+# SupremeCommander
 
 A super fast, ultra-clean macOS Spotlight alternative built natively in Rust with [Rune](https://github.com/anomalyco/rune).
 
 ## Install (macOS 14+)
 
-### One-line install (recommended)
+### [Download SupremeCommander for Mac](https://github.com/Resplendent-Data/supreme-commander/releases/latest/download/SupremeCommander.dmg)
+
+One download for Apple silicon and Intel. Open the disk image, drag **SupremeCommander** to **Applications**, then launch it from there. Press **⌘ Space** to search (**⌃ Space** if Spotlight already uses that shortcut).
+
+The download and Homebrew cask become available with the first signed SupremeCommander release. Until then, [build locally](#building-from-source).
+
+### Homebrew
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Resplendent-Data/opencommand/main/scripts/install.sh | sh
+brew tap resplendent-data/supreme-commander https://github.com/Resplendent-Data/supreme-commander.git
+brew install --cask resplendent-data/supreme-commander/supremecommander
 ```
-
-This downloads the latest GitHub Release for your Mac (`arm64` or `x86_64`), verifies its `SHA256SUMS.txt` checksum, installs `/Applications/OpenCommand.app`, and launches it.
-
-### Manual DMG install
-
-Download the latest `.dmg` from [GitHub Releases](https://github.com/Resplendent-Data/opencommand/releases/latest) and drag **OpenCommand** into **Applications**.
-
-> If you downloaded a `.dmg` from a browser while the release is ad-hoc signed (no paid Apple Developer certificate configured yet), macOS may warn on first launch — either open **System Settings → Privacy & Security → Open Anyway**, or run:
-> ```sh
-> xattr -dr com.apple.quarantine /Applications/OpenCommand.app
-> ```
 
 ### Launch at Login & Automatic Updates
 
-Once running from `/Applications/OpenCommand.app`:
+Once running from `/Applications/SupremeCommander.app`:
 - Click the magnifying-lens icon in your macOS menu bar and check **Launch at Login** (uses native macOS `SMAppService`).
-- OpenCommand automatically checks GitHub Releases in the background, downloads & SHA-256 verifies updates for your architecture, and shows **Restart to Update** in both the menu bar and the command palette footer.
+- [Sparkle](https://sparkle-project.org/) checks for updates on launch and every six hours. It verifies the signed update feed and disk image, then prepares the update for the next quit. Choose **Restart to Update** in the menu bar or launcher footer to install immediately.
+- Choose **Check for Updates…** in the menu bar to check manually. If an update requires your attention, Sparkle will show the details.
 
 ## Features
 
@@ -33,14 +30,14 @@ Once running from `/Applications/OpenCommand.app`:
 - **Adaptive App Prediction & Instant Search**: Background-indexed `/Applications`, `/System/Applications`, Utilities, CoreServices (Finder), and `~/Applications` with real macOS Finder icons (`NSWorkspace`). Shows your **top 10 predicted apps** (`⌘1`–`⌘9`, `⌘0` for #10) with calibrated softmax likelihood percentages, inline probability bars, and signal explanations (`After <App>`, `Just used`, `Morning habit`, `Frequent`, `Open now`) powered by a local multi-signal predictor learning from passive macOS app switches (`NSWorkspaceDidActivateApplicationNotification`), Markov app-to-app transitions (`P(next | current)`), circadian time-of-day/weekday habits, exponential recency decay, and one-time Spotlight cold-start seeding (`kMDItemLastUsedDate` / `kMDItemUseCount`).
 - **On-the-Fly Calculator**: Zero-dependency recursive descent math engine evaluating on every keystroke — arithmetic, implicit multiplication (`2(3+4)`, `3pi`), percentages (`20% of 1450`, `150 + 20%`), currency (`$49.99 * 3 + 8.5%`), magnitude suffixes (`1.5k * 12`), radix literals (`0xff`, `0b1010`), factorials (`5!`), and trig/log/utility functions (`sqrt`, `sin`, `sind`, `log10`, `min`, `max`, `avg`, etc.).
 - **Clipboard History**: Lightweight local `NSPasteboard` history for **text and images** (up to 100 deduplicated entries, storing copied PNG/TIFF images locally and automatically skipping concealed/transient password-manager copies) with a split-pane inspector, live image thumbnails & full fitted image previews, hex color swatches, source-app metadata, instant filtering, and one-key recopy (`⌘⇧V`, the search-bar clipboard icon, or typing `cb` / `clip`).
-- **Menu Bar & Global Hotkey**: Runs as a zero-Dock-clutter macOS accessory app (`NSStatusItem`) with **`⌘ Space`** (`cmd+space`) as the default global hotkey (falls back to `⌃ Space` if Spotlight or another launcher currently holds `⌘ Space`; override anytime with `--hotkey` or `OPENCOMMAND_HOTKEY`).
-- **Automatic Updates**: Background GitHub Releases checker with SHA-256 verification and atomic `.app` bundle replacement + relaunch.
+- **Menu Bar & Global Hotkey**: Runs as a zero-Dock-clutter macOS accessory app (`NSStatusItem`) with **`⌘ Space`** (`cmd+space`) as the default global hotkey (falls back to `⌃ Space` if Spotlight or another launcher currently holds `⌘ Space`; override anytime with `--hotkey` or `SUPREMECOMMANDER_HOTKEY`).
+- **Automatic Updates**: Signed Sparkle 2 updates delivered through GitHub Releases.
 
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
 | --- | --- |
-| `⌘ Space` (configurable) | Toggle OpenCommand from anywhere |
+| `⌘ Space` (configurable) | Toggle SupremeCommander from anywhere |
 | `⌘ ⇧ V` (in-app) | Toggle Clipboard History view (or type `cb` / `clip`) |
 | `↑` / `↓`, `⌃P` / `⌃N`, `Tab` | Navigate results or clips |
 | `↩` | Launch app, copy math result, or instantaneously recopy clip & close |
@@ -51,7 +48,7 @@ Once running from `/Applications/OpenCommand.app`:
 | `⌃ ⌘ C` | Reset memorized drag position back to screen center |
 | `⌘ K` | Clear search query |
 | `Esc` | Return to apps (in Clipboard view) or dismiss panel |
-| `⌘ Q` | Quit OpenCommand |
+| `⌘ Q` | Quit SupremeCommander |
 
 ## Building from Source
 
@@ -64,33 +61,39 @@ To use a custom hotkey (for example after disabling Apple Spotlight's `⌘ Space
 ```sh
 cargo run --release -- --hotkey cmd+space
 # or
-OPENCOMMAND_HOTKEY=cmd+space cargo run --release
+SUPREMECOMMANDER_HOTKEY=cmd+space cargo run --release
 ```
 
-### Bundling locally as `OpenCommand.app` + `.dmg`
+### Bundling locally as `SupremeCommander.app` + `.dmg`
 
 ```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
 ./scripts/bundle-macos.sh --package
-open dist/OpenCommand.app
+open dist/SupremeCommander.app
 ```
+
+This creates a universal `dist/SupremeCommander.dmg`. Local builds use ad-hoc signing. Without `SPARKLE_PUBLIC_KEY`, the menu links to GitHub Releases and automatic updates are disabled. To test the signed update path without Apple credentials, run `./scripts/test-release.sh`. It uses a temporary key and isolated test app.
 
 ## Releasing & CI/CD
 
-- **CI** (`.github/workflows/ci.yml`): Runs `cargo clippy --all-targets -- -D warnings`, `cargo test`, and packages `OpenCommand.app` on every push to `main` and pull request.
-- **Releases** (`.github/workflows/release.yml`): Bump `version` in `Cargo.toml`, tag `vX.Y.Z`, and push the tag (`git tag v0.2.0 && git push origin v0.2.0`). GitHub Actions builds both `macos-arm64` and `macos-x86_64` `.dmg` + `.zip` archives, publishes `SHA256SUMS.txt`, and creates the GitHub Release — which existing installs pick up automatically.
-- **Optional Apple Developer Signing & Notarization**: To eliminate macOS Gatekeeper prompts for browser-downloaded `.dmg` files, add these repository secrets under **Settings → Secrets and variables → Actions**:
-  - `APPLE_CERTIFICATE_P12` (base64-encoded Developer ID Application `.p12`)
-  - `APPLE_CERTIFICATE_PASSWORD`
-  - `APPLE_ID`
-  - `APPLE_APP_PASSWORD` (app-specific password)
-  - `APPLE_TEAM_ID`
+### One-time setup
+
+1. Run `./scripts/setup-sparkle.sh` with GitHub CLI signed in to the repository. It creates an Ed25519 key in your login Keychain, sets the `SPARKLE_PUBLIC_KEY` Actions variable and uploads `SPARKLE_PRIVATE_KEY` as an Actions secret. Back up the key securely. Keep the same pair across releases: installed copies require a valid signed feed.
+2. Once enrolled in the Apple Developer Program, add these **Actions secrets**: `APPLE_CERTIFICATE_P12` (base64 of the exported **Developer ID Application** certificate and private key), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_APP_PASSWORD` (app-specific password), and `APPLE_TEAM_ID`.
+3. Allow the release workflow to push the generated `Casks/supremecommander.rb` to `main`. It pins the versioned DMG URL and SHA-256; the app and Homebrew use the same file.
+
+### Publish a release
+
+Update the version in `Cargo.toml` and `Cargo.lock`, merge to `main`, and tag that commit (e.g. `git tag v0.2.0 && git push origin v0.2.0`). The Release workflow also accepts manual runs **on a matching tag**.
+
+CI runs Clippy, unit tests and a universal packaging smoke test. The release job signs the app and embedded framework, notarizes and staples the app before building the DMG, then signs, notarizes and staples the DMG. It verifies the disk image and Sparkle signatures before publishing `SupremeCommander.dmg`, `SHA256SUMS.txt` and `appcast.xml` together. The stable feed points at a version-specific download to keep checks and downloads consistent across releases.
 
 ## Headless Snapshots & Tests
 
 ```sh
 cargo test
 cargo build
-./target/debug/opencommand --scene apps --crop oc-root --scale 2 --snap apps.png
-./target/debug/opencommand --scene clipboard --crop oc-root --scale 2 --snap clipboard.png
-./target/debug/opencommand --scene math --crop oc-root --scale 2 --snap math.png
+./target/debug/supremecommander --scene apps --crop sc-root --scale 2 --snap apps.png
+./target/debug/supremecommander --scene clipboard --crop sc-root --scale 2 --snap clipboard.png
+./target/debug/supremecommander --scene math --crop sc-root --scale 2 --snap math.png
 ```
