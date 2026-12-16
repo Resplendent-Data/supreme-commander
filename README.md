@@ -8,7 +8,7 @@ A super fast, ultra-clean macOS Spotlight alternative built natively in Rust wit
 
 One download for Apple silicon and Intel. Open the disk image, drag **SupremeCommander** to **Applications**, then launch it from there. Press **⌘ Space** to search (**⌃ Space** if Spotlight already uses that shortcut).
 
-The download and Homebrew cask become available with the first signed SupremeCommander release. Until then, [build locally](#building-from-source).
+If macOS Gatekeeper warns on an ad-hoc signed release, run `xattr -cr /Applications/SupremeCommander.app` (or pass `--no-quarantine` to `brew install --cask`).
 
 ### Homebrew
 
@@ -20,7 +20,7 @@ brew install --cask resplendent-data/supreme-commander/supremecommander
 ### Launch at Login & Automatic Updates
 
 Once running from `/Applications/SupremeCommander.app`:
-- Click the magnifying-lens icon in your macOS menu bar and check **Launch at Login** (uses native macOS `SMAppService`).
+- Click the **SC** icon in your macOS menu bar and check **Launch at Login** (uses native macOS `SMAppService`).
 - [Sparkle](https://sparkle-project.org/) checks for updates on launch and every six hours. It verifies the signed update feed and disk image, then prepares the update for the next quit. Choose **Restart to Update** in the menu bar or launcher footer to install immediately.
 - Choose **Check for Updates…** in the menu bar to check manually. If an update requires your attention, Sparkle will show the details.
 

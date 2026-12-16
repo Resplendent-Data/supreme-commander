@@ -1,4 +1,4 @@
-//! Crisp vector SVG icons for SupremeCommander's UI and a 2× macOS menu bar template icon.
+//! Crisp vector SVG icons for SupremeCommander's UI and 1×/2× macOS menu bar SC template icons.
 
 use rune::{Icon, TrayIcon};
 
@@ -86,44 +86,111 @@ pub static BACK: Icon = Icon {
     body: r#"<path d="M14.5 6.5L9 12L14.5 17.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-/// Generates a crisp 2× (36×36 px @ 18×18 pt) macOS template image of a minimalist
-/// spotlight magnifying lens for `NSStatusBar`.
-pub fn macos_tray_icon() -> TrayIcon {
-    const SIZE: u32 = 36;
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+/// Returns `true` when `(ux, uy)` lies inside the stroked Supreme Commander `SC` monogram
+/// defined in [`crate::brand`] (butt caps, harmonic circular arcs, `y ∈ [7, 25]`).
+fn point_in_sc_monogram(ux: f32, uy: f32, c_start: f32, half_stroke: f32) -> bool {
+    // Letter S: `M19 7H8a4.5 4.5 0 1 0 0 9h6a4.5 4.5 0 1 1 0 9H2`
+    if (8.0..=19.0).contains(&ux) && (uy - 7.0).abs() <= half_stroke {
+        return true;
+    }
+    if ux <= 8.0 && ((ux - 8.0).hypot(uy - 11.5) - 4.5).abs() <= half_stroke {
+        return true;
+    }
+    if (8.0..=14.0).contains(&ux) && (uy - 16.0).abs() <= half_stroke {
+        return true;
+    }
+    if ux >= 14.0 && ((ux - 14.0).hypot(uy - 20.5) - 4.5).abs() <= half_stroke {
+        return true;
+    }
+    if (2.0..=14.0).contains(&ux) && (uy - 25.0).abs() <= half_stroke {
+        return true;
+    }
 
-    // Lens center slightly upper-left, handle extending to lower-right.
-    let cx = 15.5_f32;
-    let cy = 15.5_f32;
-    let radius = 8.6_f32;
-    let stroke = 1.65_f32;
-    let hx0 = 21.8_f32;
-    let hy0 = 21.8_f32;
-    let hx1 = 29.0_f32;
-    let hy1 = 29.0_f32;
-    let hdx = hx1 - hx0;
-    let hdy = hy1 - hy0;
-    let hlen2 = hdx * hdx + hdy * hdy;
+    // Letter C: `M20 7h-9a9 9 0 0 0 0 18h9` offset horizontally by `c_start`.
+    let cx = c_start + 11.0;
+    let right = c_start + 20.0;
+    if (cx..=right).contains(&ux) && (uy - 7.0).abs() <= half_stroke {
+        return true;
+    }
+    if ux <= cx && ((ux - cx).hypot(uy - 16.0) - 9.0).abs() <= half_stroke {
+        return true;
+    }
+    if (cx..=right).contains(&ux) && (uy - 25.0).abs() <= half_stroke {
+        return true;
+    }
+    false
+}
 
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
+/// Rasterizes the Supreme Commander `SC` monogram into a straight-alpha template RGBA bitmap
+/// at `scale` (`1.0` for 1× `24×18`, `2.0` for 2× Retina `48×36`), aligning all three horizontal
+/// bars to exact pixel boundaries (`18` brand units = `10 pt`, stroke = `2 pt`).
+fn rasterize_sc_tray(width: u32, height: u32, scale: f32) -> Vec<u8> {
+    const C_START: f32 = 21.5;
+    const HALF_STROKE: f32 = 1.8; // 3.6 brand units = exact 2.0 pt (4 px @ 2×, 2 px @ 1×)
+    const SS: u32 = 8;
 
-            let dist_ring = ((px - cx).hypot(py - cy) - radius).abs();
-            let ring_alpha = (stroke - dist_ring + 0.6).clamp(0.0, 1.0);
+    let unit_px = (10.0 / 18.0) * scale;
+    let min_u = 3.5 - HALF_STROKE;
+    let max_u = C_START + 20.0;
+    let center_u = 0.5 * (min_u + max_u) - 0.15;
+    let center_x = width as f32 * 0.5;
+    let center_y = height as f32 * 0.5;
+    let inv_ss = 1.0 / SS as f32;
+    let inv_samples = 1.0 / (SS * SS) as f32;
 
-            let t = (((px - hx0) * hdx + (py - hy0) * hdy) / hlen2).clamp(0.0, 1.0);
-            let dist_handle = (px - (hx0 + t * hdx)).hypot(py - (hy0 + t * hdy));
-            let handle_alpha = (stroke - dist_handle + 0.6).clamp(0.0, 1.0);
-
-            let alpha = (ring_alpha.max(handle_alpha) * 255.0).round() as u8;
-            let idx = ((y * SIZE + x) * 4) as usize;
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let mut hits = 0u32;
+            for sy in 0..SS {
+                let py = y as f32 + (sy as f32 + 0.5) * inv_ss;
+                let uy = 16.0 + (py - center_y) / unit_px;
+                for sx in 0..SS {
+                    let px = x as f32 + (sx as f32 + 0.5) * inv_ss;
+                    let ux = center_u + (px - center_x) / unit_px;
+                    if point_in_sc_monogram(ux, uy, C_START, HALF_STROKE) {
+                        hits += 1;
+                    }
+                }
+            }
+            let alpha = (hits as f32 * inv_samples * 255.0).round() as u8;
+            let idx = ((y * width + x) * 4) as usize;
             pixels[idx..idx + 4].copy_from_slice(&[255, 255, 255, alpha]);
         }
     }
+    pixels
+}
 
-    TrayIcon::rgba(SIZE, SIZE, pixels)
-        .point_size(18.0, 18.0)
+/// Generates crisp 2× (`48×36 px`) and 1× (`24×18 px`) macOS template images of the
+/// Supreme Commander `SC` monogram (`24×18 pt`) for `NSStatusBar`.
+pub fn macos_tray_icon() -> TrayIcon {
+    let px_2x = rasterize_sc_tray(48, 36, 2.0);
+    let px_1x = rasterize_sc_tray(24, 18, 1.0);
+    TrayIcon::rgba(48, 36, px_2x)
+        .with_rgba(24, 18, px_1x)
+        .point_size(24.0, 18.0)
         .template(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sc_tray_bitmap_is_pixel_aligned_and_bounded() {
+        let px_2x = rasterize_sc_tray(48, 36, 2.0);
+        assert_eq!(px_2x.len(), 48 * 36 * 4);
+        // Top and bottom rows should stay completely transparent (clean vertical padding).
+        for x in 0..48 {
+            assert_eq!(px_2x[x * 4 + 3], 0);
+            assert_eq!(px_2x[(35 * 48 + x) * 4 + 3], 0);
+        }
+        // Horizontal bars at y=6..10, y=16..20, y=26..30 should contain solid ink (alpha 255).
+        let opaque_count = px_2x.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count();
+        assert!(opaque_count > 250, "expected crisp solid SC strokes, got {opaque_count}");
+
+        let px_1x = rasterize_sc_tray(24, 18, 1.0);
+        assert_eq!(px_1x.len(), 24 * 18 * 4);
+        assert!(px_1x.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+    }
 }

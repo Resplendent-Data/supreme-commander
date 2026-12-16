@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Validate version and release ref
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -28,14 +30,23 @@ jobs:
             exit 1
           fi
           echo "TAG=v$VERSION" >> "$GITHUB_ENV"
-          : "${SPARKLE_PUBLIC_KEY:?Missing Sparkle public key}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [[ -n "${SPARKLE_PUBLIC_KEY:-}" && -n "${SPARKLE_PRIVATE_KEY:-}" ]]; then
+            echo "SPARKLE_ENABLED=1" >> "$GITHUB_ENV"
+          elif [[ -n "${SPARKLE_PUBLIC_KEY:-}" || -n "${SPARKLE_PRIVATE_KEY:-}" ]]; then
+            echo "::error::Both SPARKLE_PUBLIC_KEY and SPARKLE_PRIVATE_KEY must be configured together"
+            exit 1
+          else
+            echo "No Sparkle keys configured; releasing without a signed appcast feed."
+            echo "SPARKLE_ENABLED=0" >> "$GITHUB_ENV"
+          fi
 
       - name: Install Rust targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
 
-      - name: Configure Developer ID and notarization
+      - name: Configure Developer ID and notarization (optional)
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -43,7 +54,11 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          : "${APPLE_CERTIFICATE_P12:?Missing Developer ID Application certificate}"
+          if [[ -z "${APPLE_CERTIFICATE_P12:-}" ]]; then
+            echo "No APPLE_CERTIFICATE_P12 secret configured; using ad-hoc codesigning without notarization."
+            echo "NOTARIZE_ENABLED=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
           : "${APPLE_CERTIFICATE_PASSWORD:?}" "${APPLE_ID:?}" "${APPLE_APP_PASSWORD:?}" "${APPLE_TEAM_ID:?}"
           KC="$RUNNER_TEMP/signing.keychain-db"
           PASSWORD="$(openssl rand -hex 32)"
@@ -58,11 +73,17 @@ jobs:
           IDENTITY="$(security find-identity -v -p codesigning "$KC" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
           [[ "$IDENTITY" == "Developer ID Application: "*"($APPLE_TEAM_ID)" ]]
           echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "NOTARIZE_ENABLED=1" >> "$GITHUB_ENV"
           xcrun notarytool store-credentials "$NOTARY_PROFILE" --apple-id "$APPLE_ID" \
             --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID"
 
-      - name: Sign, notarize and verify the universal app and disk image
-        run: ./scripts/bundle-macos.sh --notarize
+      - name: Bundle universal app and disk image
+        run: |
+          if [[ "${NOTARIZE_ENABLED:-0}" == "1" ]]; then
+            ./scripts/bundle-macos.sh --notarize
+          else
+            ./scripts/bundle-macos.sh --package
+          fi
 
       - name: Remove temporary signing keychain
         if: always()
@@ -76,20 +97,37 @@ jobs:
         run: |
           gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" --jq .body > dist/notes.md
 
-      - name: Sign and verify Sparkle feed and generate pinned cask
+      - name: Prepare Sparkle feed and pinned Homebrew cask
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-        run: ./scripts/prepare-release.sh "$TAG"
+        run: |
+          if [[ "${SPARKLE_ENABLED:-0}" == "1" ]]; then
+            ./scripts/prepare-release.sh "$TAG"
+          else
+            (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+            digest="$(shasum -a 256 dist/SupremeCommander.dmg | cut -d' ' -f1)"
+            grep -Fxq "$digest  SupremeCommander.dmg" dist/SHA256SUMS.txt
+            sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256@/$digest/g" \
+              scripts/supremecommander.rb.in > dist/supremecommander.rb
+            ruby -c dist/supremecommander.rb
+          fi
 
       - name: Publish complete release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo '[Download for Mac](https://github.com/Resplendent-Data/supreme-commander/releases/download/'"$TAG"'/SupremeCommander.dmg) · macOS 14+ · Apple silicon and Intel' > dist/release.md
-          echo >> dist/release.md
+          printf '%s\n' '[Download for Mac](https://github.com/Resplendent-Data/supreme-commander/releases/download/'"$TAG"'/SupremeCommander.dmg) · macOS 14+ · Apple silicon and Intel' > dist/release.md
+          if [[ "${NOTARIZE_ENABLED:-0}" != "1" ]]; then
+            printf '\n%s\n' '> **Ad-hoc signed build**: If macOS Gatekeeper blocks the first launch, run `xattr -cr /Applications/SupremeCommander.app` (or install via Homebrew with `brew install --cask --no-quarantine resplendent-data/supreme-commander/supremecommander`).' >> dist/release.md
+          fi
+          printf '\n' >> dist/release.md
           cat dist/notes.md >> dist/release.md
+          assets=(dist/SupremeCommander.dmg dist/SHA256SUMS.txt)
+          if [[ -f dist/appcast.xml ]]; then
+            assets+=(dist/appcast.xml)
+          fi
           gh release create "$TAG" --verify-tag --latest --title "SupremeCommander $TAG" \
-            --notes-file dist/release.md dist/SupremeCommander.dmg dist/appcast.xml dist/SHA256SUMS.txt
+            --notes-file dist/release.md "${assets[@]}"
 
       - name: Update the Homebrew tap on main
         run: |
@@ -98,6 +136,8 @@ jobs:
           mkdir -p Casks
           cp dist/supremecommander.rb Casks/supremecommander.rb
           git add Casks/supremecommander.rb
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m "Update SupremeCommander Homebrew cask to $TAG"
-          git push origin HEAD:main
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Update SupremeCommander Homebrew cask to $TAG"
+            git push origin HEAD:main
+          fi
