@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::predictor::{AppPredictor, PredictContext};
 
@@ -94,8 +95,78 @@ impl AppEntry {
     }
 }
 
-/// Scans standard macOS application folders. Designed to run on a background thread.
-pub fn scan_macos_apps() -> Vec<AppEntry> {
+/// Lightweight fingerprint of macOS application directories used to detect newly installed,
+/// renamed, or removed `.app` bundles without idle polling.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppDirsStamp {
+    entries: Vec<(PathBuf, Option<SystemTime>, usize)>,
+}
+
+impl AppDirsStamp {
+    /// Captures the current directory stamp for the standard macOS application roots.
+    pub fn capture_macos() -> Self {
+        let roots = macos_app_roots();
+        Self::capture_for_roots(&roots)
+    }
+
+    /// Captures `(dir, mtime, child_count)` for each root and its immediate non-`.app`
+    /// subdirectories (matching `scan_macos_apps` depth traversal).
+    pub fn capture_for_roots(roots: &[(PathBuf, AppCategory, usize)]) -> Self {
+        let mut entries = Vec::with_capacity(roots.len() * 3);
+        for (root, _, depth) in roots {
+            collect_dir_stamp(root, *depth, &mut entries);
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Self { entries }
+    }
+}
+
+fn collect_dir_stamp(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(PathBuf, Option<SystemTime>, usize)>,
+) {
+    let Ok(meta) = fs::metadata(dir) else {
+        out.push((dir.to_path_buf(), None, 0));
+        return;
+    };
+    let modified = meta.modified().ok();
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        out.push((dir.to_path_buf(), modified, 0));
+        return;
+    };
+
+    let mut count = 0usize;
+    let mut subdirs = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') {
+            continue;
+        }
+        count += 1;
+        if depth > 1
+            && !fname.ends_with(".app")
+            && !fname.ends_with(".APP")
+            && fs::metadata(&path).is_ok_and(|m| m.is_dir())
+            && !path
+                .canonicalize()
+                .ok()
+                .and_then(|c| c.extension().map(|e| e.eq_ignore_ascii_case("app")))
+                .unwrap_or(false)
+        {
+            subdirs.push(path);
+        }
+    }
+    out.push((dir.to_path_buf(), modified, count));
+    for sub in subdirs {
+        collect_dir_stamp(&sub, depth - 1, out);
+    }
+}
+
+fn macos_app_roots() -> Vec<(PathBuf, AppCategory, usize)> {
     let mut roots: Vec<(PathBuf, AppCategory, usize)> = vec![
         (PathBuf::from("/Applications"), AppCategory::Application, 2),
         (PathBuf::from("/System/Applications"), AppCategory::System, 2),
@@ -107,18 +178,34 @@ pub fn scan_macos_apps() -> Vec<AppEntry> {
         roots.push((user_apps, AppCategory::User, 2));
     }
 
+    roots
+}
+
+/// Scans standard macOS application folders and captures their directory stamp in one pass so
+/// subsequent summons can detect installs/uninstalls cheaply off the UI thread.
+pub fn scan_macos_apps_with_stamp() -> (Vec<AppEntry>, AppDirsStamp) {
+    let roots = macos_app_roots();
+    // Capture the stamp before scanning so any install racing with the scan still invalidates it.
+    let stamp = AppDirsStamp::capture_for_roots(&roots);
+    let apps = scan_roots(&roots, true);
+    (apps, stamp)
+}
+
+fn scan_roots(roots: &[(PathBuf, AppCategory, usize)], include_finder: bool) -> Vec<AppEntry> {
     let mut seen_canonical: HashSet<PathBuf> = HashSet::with_capacity(192);
     let mut seen_names: HashSet<String> = HashSet::with_capacity(192);
     let mut apps: Vec<AppEntry> = Vec::with_capacity(160);
 
     // Always include Finder.
-    let finder = PathBuf::from("/System/Library/CoreServices/Finder.app");
-    if finder.exists() {
-        register_bundle(&finder, AppCategory::System, &mut seen_canonical, &mut seen_names, &mut apps);
+    if include_finder {
+        let finder = PathBuf::from("/System/Library/CoreServices/Finder.app");
+        if finder.exists() {
+            register_bundle(&finder, AppCategory::System, &mut seen_canonical, &mut seen_names, &mut apps);
+        }
     }
 
     for (root, default_cat, depth) in roots {
-        scan_dir(&root, default_cat, depth, &mut seen_canonical, &mut seen_names, &mut apps);
+        scan_dir(root, *default_cat, *depth, &mut seen_canonical, &mut seen_names, &mut apps);
     }
 
     apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
@@ -510,9 +597,63 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn scans_real_macos_applications() {
-        let apps = scan_macos_apps();
+        let (apps, _) = scan_macos_apps_with_stamp();
         assert!(apps.len() >= 10, "expected real macOS apps, got {}", apps.len());
         assert!(apps.iter().any(|a| a.name == "Finder"), "Finder should be indexed");
         assert!(apps.iter().any(|a| a.name == "Safari"), "Safari should be indexed");
+    }
+
+    #[test]
+    fn app_dirs_stamp_detects_installs_removals_subdirs_and_new_roots() {
+        let unique = format!(
+            "sc-app-stamp-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let base = std::env::temp_dir().join(unique);
+        let root_a = base.join("Applications");
+        let root_b = base.join("UserApps");
+        let sub = root_a.join("Utilities");
+        fs::create_dir_all(&sub).expect("create test dirs");
+
+        let roots = vec![
+            (root_a.clone(), AppCategory::Application, 2),
+            (root_b.clone(), AppCategory::User, 2),
+        ];
+
+        let s0 = AppDirsStamp::capture_for_roots(&roots);
+        assert_eq!(s0, AppDirsStamp::capture_for_roots(&roots), "stable stamp when unchanged");
+
+        // Installing a new .app in root_a changes the stamp and appears in scan_roots.
+        let app1 = root_a.join("Helldive.app");
+        fs::create_dir(&app1).expect("create Helldive.app");
+        let s1 = AppDirsStamp::capture_for_roots(&roots);
+        assert_ne!(s0, s1);
+        let apps = scan_roots(&roots, false);
+        assert!(apps.iter().any(|a| a.name == "Helldive"));
+
+        // Installing a new .app inside a depth-1 subdirectory also invalidates the stamp.
+        let util_app = sub.join("Probe.app");
+        fs::create_dir(&util_app).expect("create Probe.app");
+        let s2 = AppDirsStamp::capture_for_roots(&roots);
+        assert_ne!(s1, s2);
+        let apps2 = scan_roots(&roots, false);
+        assert!(apps2.iter().any(|a| a.name == "Probe"));
+
+        // Creating a previously missing root (e.g. ~/Applications) invalidates the stamp.
+        fs::create_dir_all(root_b.join("Custom.app")).expect("create UserApps/Custom.app");
+        let s3 = AppDirsStamp::capture_for_roots(&roots);
+        assert_ne!(s2, s3);
+        let apps3 = scan_roots(&roots, false);
+        assert!(apps3.iter().any(|a| a.name == "Custom"));
+
+        // Removing an app invalidates the stamp again.
+        fs::remove_dir(&app1).expect("remove Helldive.app");
+        let s4 = AppDirsStamp::capture_for_roots(&roots);
+        assert_ne!(s3, s4);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

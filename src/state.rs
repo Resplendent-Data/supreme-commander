@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rune::{
@@ -10,7 +11,7 @@ use rune::{
     TextEdit, Tx, Waker, WindowHandle, WindowPlacement,
 };
 
-use crate::apps::{AppEntry, sample_apps};
+use crate::apps::{AppDirsStamp, AppEntry, sample_apps, scan_macos_apps_with_stamp};
 use crate::clipboard_history::{
     ClipEntry, ClipImageMeta, ClipKind, ClipboardHistory, PromotedClip, read_image_clip_png,
 };
@@ -37,6 +38,52 @@ const SCREEN_CHANGE_GRACE_SECS: f64 = 1.2;
 /// Deep link into macOS System Settings → Privacy & Security → Accessibility.
 pub const ACCESSIBILITY_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+static APP_RESCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct RescanGuard;
+
+impl Drop for RescanGuard {
+    fn drop(&mut self) {
+        APP_RESCAN_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+/// Checks standard macOS application directories off the UI thread and refreshes the live app list
+/// only when a directory stamp changed (or always when `force` is `true`).
+pub fn spawn_background_app_rescan(
+    handle: AppHandle<SupremeCommanderState>,
+    expected_stamp: Option<AppDirsStamp>,
+    force: bool,
+) {
+    if APP_RESCAN_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let spawned = std::thread::Builder::new()
+        .name("supremecommander-rescan".to_owned())
+        .spawn(move || {
+            let _guard = RescanGuard;
+            if !force
+                && let Some(prev) = expected_stamp
+                && AppDirsStamp::capture_macos() == prev
+            {
+                return;
+            }
+            let (apps, stamp) = scan_macos_apps_with_stamp();
+            handle.update(move |s, tx| {
+                s.refresh_indexed_apps(apps, stamp, force, tx.scale());
+                tx.instant();
+            });
+        });
+
+    if spawned.is_err() {
+        APP_RESCAN_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 /// Active view mode inside the SupremeCommander panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +114,8 @@ pub struct SupremeCommanderState {
     pub wordmark_height: Option<f32>,
     pub query: TextEdit,
     pub apps: Vec<AppEntry>,
+    /// Directory stamp from the last completed macOS application scan for zero-idle auto-rescanning.
+    pub apps_stamp: Option<AppDirsStamp>,
     pub indexing: bool,
     pub predictor: AppPredictor,
     /// Canonical key of the macOS app currently frontmost (for Markov transition prediction).
@@ -108,6 +157,8 @@ pub struct SupremeCommanderState {
     pub auto_hide_on_blur: bool,
     /// Enables synthetic `⌘V` auto-paste after copying a clip (disabled in headless scenes and tests).
     pub live_paste: bool,
+    /// Enables automatic background rescanning of macOS application directories on summon/activation.
+    pub live_rescan: bool,
     /// Cached macOS Accessibility trust state (refreshed when entering Clipboard mode or pasting).
     pub accessibility_trusted: bool,
     /// Last observed non-self frontmost app PID, used to restore focus if SupremeCommander became active.
@@ -126,6 +177,7 @@ impl SupremeCommanderState {
             wordmark_height: None,
             query,
             apps: Vec::new(),
+            apps_stamp: None,
             indexing: true,
             predictor: AppPredictor::default(),
             frontmost_app: None,
@@ -153,6 +205,7 @@ impl SupremeCommanderState {
             pending_pos_save_at: None,
             auto_hide_on_blur,
             live_paste: false,
+            live_rescan: false,
             accessibility_trusted: true,
             last_frontmost_pid: None,
             #[cfg(test)]
@@ -217,12 +270,54 @@ impl SupremeCommanderState {
         }
     }
 
-    pub fn set_indexed_apps(&mut self, apps: Vec<AppEntry>, predictor: AppPredictor, scale: f32) {
+    pub fn set_indexed_apps(
+        &mut self,
+        apps: Vec<AppEntry>,
+        stamp: AppDirsStamp,
+        predictor: AppPredictor,
+        scale: f32,
+    ) {
         self.apps = apps;
+        self.apps_stamp = Some(stamp);
         self.predictor = predictor;
         self.indexing = false;
         self.recompute_results();
         self.ensure_visible_icons(scale, false);
+    }
+
+    /// Replaces only the indexed application catalog without disturbing in-memory predictor or
+    /// clipboard history state. Recomputes active search results in place.
+    pub fn refresh_indexed_apps(
+        &mut self,
+        apps: Vec<AppEntry>,
+        stamp: AppDirsStamp,
+        clear_icons: bool,
+        scale: f32,
+    ) {
+        self.apps = apps;
+        self.apps_stamp = Some(stamp);
+        self.indexing = false;
+        if clear_icons {
+            self.icons.clear();
+        } else {
+            let live_paths: HashSet<&Path> =
+                self.apps.iter().map(|a| a.icon_path.as_path()).collect();
+            self.icons.retain(|path, _| live_paths.contains(path.as_path()));
+        }
+        self.recompute_results();
+        self.ensure_visible_icons(scale, false);
+    }
+
+    /// Schedules a lightweight background rescan of macOS application folders when directory stamps
+    /// have changed (or unconditionally when `force` is `true`).
+    pub fn maybe_rescan_apps(&self, force: bool) {
+        if !self.live_rescan || self.indexing {
+            return;
+        }
+        if let Some(handle) = self.handle.clone() {
+            let expected = (!force).then(|| self.apps_stamp.clone()).flatten();
+            spawn_background_app_rescan(handle, expected, force);
+        }
     }
 
     /// Installs persisted clipboard history loaded off-thread, preserving any fresh clips captured
@@ -307,6 +402,9 @@ impl SupremeCommanderState {
             self.last_frontmost_pid = Some(pid);
         }
         self.predictor.record_activation(&key);
+        if !self.apps.iter().any(|a| a.canonical_id == key) {
+            self.maybe_rescan_apps(false);
+        }
         // Only recompute immediately if panel is hidden or query is empty so typing never shifts.
         if self.query.text.trim().is_empty() {
             self.recompute_results();
@@ -924,6 +1022,7 @@ impl SupremeCommanderState {
         self.query.focused = true;
         self.recompute_results();
         self.ensure_visible_icons(tx.scale(), false);
+        self.maybe_rescan_apps(false);
         tx.focus("search-input", false);
         self.apply_target_position(INITIAL_HEIGHT);
         if let Some(handle) = self.handle.as_ref() {

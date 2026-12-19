@@ -24,7 +24,7 @@ use rune::{
     WindowOptions,
 };
 
-use crate::apps::scan_macos_apps;
+use crate::apps::scan_macos_apps_with_stamp;
 use crate::clipboard_history::ClipboardHistory;
 use crate::macos_observer::{MacAppObserver, MacClipboardMonitor, snapshot_workspace};
 use crate::predictor::{AppPredictor, fetch_spotlight_cold_start};
@@ -128,9 +128,9 @@ fn refresh_tray_menu(
     }
 }
 
-fn spawn_app_scan(handle: AppHandle<SupremeCommanderState>) {
+fn spawn_initial_scan(handle: AppHandle<SupremeCommanderState>) {
     std::thread::spawn(move || {
-        let apps = scan_macos_apps();
+        let (apps, stamp) = scan_macos_apps_with_stamp();
         let predictor = AppPredictor::load();
         let clip_history = ClipboardHistory::load();
         let needs_seed = predictor.needs_spotlight_seed();
@@ -142,7 +142,7 @@ fn spawn_app_scan(handle: AppHandle<SupremeCommanderState>) {
 
         handle.update(move |s, tx| {
             s.set_clipboard_history(clip_history, tx.scale());
-            s.set_indexed_apps(apps, predictor, tx.scale());
+            s.set_indexed_apps(apps, stamp, predictor, tx.scale());
             tx.instant();
         });
 
@@ -281,6 +281,7 @@ fn main() {
         let mut s = SupremeCommanderState::new(init_label, auto_hide, initial_prefs);
         s.handle = Some(init_handle);
         s.live_paste = !headless;
+        s.live_rescan = !headless;
         if !headless {
             s.accessibility_trusted = macos_observer::accessibility_trusted();
             s.last_frontmost_pid = macos_observer::frontmost_non_self_pid();
@@ -406,7 +407,7 @@ fn main() {
                         s.reset_position_to_center();
                         s.summon(tx);
                     }),
-                    "rescan" => spawn_app_scan(tray_handle.clone()),
+                    "rescan" => tray_handle.update(|s, _| s.maybe_rescan_apps(true)),
                     "update" => tray_handle.update(|s, tx| s.trigger_update_action(tx)),
                     "login" => {
                         let tray_ref = tray_for_cb.clone();
@@ -467,7 +468,7 @@ fn main() {
             }
 
             // Index macOS apps + usage model off the UI thread.
-            spawn_app_scan(ready_handle.clone());
+            spawn_initial_scan(ready_handle.clone());
 
             // Show the launcher panel immediately on first launch unless `--hidden` was passed.
             if !start_hidden {
@@ -859,5 +860,58 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.shell_request, Some(Shell::Close));
+    }
+
+    #[test]
+    fn clicking_any_clipboard_row_immediately_copies_and_triggers_paste() {
+        let mut rt = make_runtime("");
+        let mem = rune::clipboard::memory();
+        rt.use_clipboard(&mem);
+
+        let mut ev = KeyEvent::from(Key::Command('v'));
+        ev.mods.shift = true;
+        rt.key(ev);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.clip_selected, 0);
+
+        // Click an unselected clip row (index 2) once — it should paste on the first click.
+        let target_entry = rt.state.clipboard_history.entries()[2].clone();
+        let row_key = format!("clip-row-{}", target_entry.id);
+        let (x, y) = rt.find(&row_key).expect("third clipboard row should exist");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(mem.text().as_deref().map(String::as_str), Some(target_entry.text.as_str()));
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        assert_eq!(rt.state.paste_requests, 1);
+    }
+
+    #[test]
+    fn refresh_indexed_apps_surfaces_newly_installed_app_for_active_query() {
+        let mut rt = make_runtime("helldive");
+        assert!(rt.state.results.is_empty());
+
+        let mut updated = rt.state.apps.clone();
+        updated.push(
+            apps::AppEntry::from_path(
+                PathBuf::from("/Applications/Helldive.app"),
+                apps::AppCategory::Application,
+            )
+            .expect("Helldive app entry"),
+        );
+
+        rt.update(|s, tx| {
+            s.refresh_indexed_apps(updated, apps::AppDirsStamp::default(), false, tx.scale());
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.results.len(), 1);
+        match &rt.state.results.items[0] {
+            provider::ResultKind::App(m) => {
+                assert_eq!(rt.state.apps[m.app_index].name, "Helldive");
+            }
+            other => panic!("expected Helldive app match, got {other:?}"),
+        }
     }
 }

@@ -696,15 +696,16 @@ fn build_clip_row(
         .continuous_corners()
         .center_y()
         .motion(motion::SNAPPY)
-        .on_press_tx(move |s: &mut SupremeCommanderState, tx: &mut Tx| {
-            if s.clip_selected == match_idx {
-                s.recopy_clip_at(match_idx, ClipCopyBehavior::CopyAndPaste, tx);
-            } else {
+        .on_hover_change(move |s: &mut SupremeCommanderState, inside: bool, tx: &mut Tx| {
+            if inside && s.clip_selected != match_idx {
                 s.clip_selected = match_idx;
                 s.copy_toast = crate::state::CopyToast::Idle;
                 s.ensure_visible_clip_images(tx.scale(), false);
-                tx.haptic(rune::Haptic::Selection);
             }
+        })
+        .on_press_tx(move |s: &mut SupremeCommanderState, tx: &mut Tx| {
+            s.clip_selected = match_idx;
+            s.recopy_clip_at(match_idx, ClipCopyBehavior::CopyAndPaste, tx);
         })
         .child(clip_kind_indicator(entry, selected, s, p))
         .child(
@@ -1358,6 +1359,31 @@ fn build_footer(s: &SupremeCommanderState, p: &Palette, dark: bool, height: f32)
                     .font(TextStyle::new(11.5, 560.0))
                     .color(p.success),
             )
+    } else if s.mode == PanelMode::Clipboard && !s.accessibility_trusted {
+        row()
+            .key("footer-accessibility-btn")
+            .role("button")
+            .label("Enable Accessibility permission for instant auto-paste")
+            .hit()
+            .h(20.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(6.0)
+            .continuous_corners()
+            .fill(p.accent_soft)
+            .border(1.0, p.accent_border)
+            .hover(p.row_hover)
+            .center_y()
+            .motion(motion::SNAPPY)
+            .on_press_tx(|s: &mut SupremeCommanderState, tx: &mut Tx| {
+                s.open_accessibility_settings(tx);
+            })
+            .child(el().size(5.5, 5.5).radius(2.75).fill(p.accent))
+            .child(
+                text("Enable auto-paste")
+                    .font(TextStyle::new(11.0, 560.0))
+                    .color(p.accent),
+            )
     } else if let UpdateState::Ready { version, .. } = &s.update_state {
         row()
             .key("footer-update-btn")
@@ -1399,31 +1425,6 @@ fn build_footer(s: &SupremeCommanderState, p: &Palette, dark: bool, height: f32)
             .on_press_tx(|s: &mut SupremeCommanderState, tx: &mut Tx| s.trigger_update_action(tx))
             .child(
                 text(format!("v{version} available"))
-                    .font(TextStyle::new(11.0, 560.0))
-                    .color(p.accent),
-            )
-    } else if s.mode == PanelMode::Clipboard && !s.accessibility_trusted {
-        row()
-            .key("footer-accessibility-btn")
-            .role("button")
-            .label("Enable Accessibility permission for instant auto-paste")
-            .hit()
-            .h(20.0)
-            .px(8.0)
-            .gap(5.0)
-            .radius(6.0)
-            .continuous_corners()
-            .fill(p.accent_soft)
-            .border(1.0, p.accent_border)
-            .hover(p.row_hover)
-            .center_y()
-            .motion(motion::SNAPPY)
-            .on_press_tx(|s: &mut SupremeCommanderState, tx: &mut Tx| {
-                s.open_accessibility_settings(tx);
-            })
-            .child(el().size(5.5, 5.5).radius(2.75).fill(p.accent))
-            .child(
-                text("Enable auto-paste")
                     .font(TextStyle::new(11.0, 560.0))
                     .color(p.accent),
             )

@@ -75,9 +75,16 @@ mod platform {
 
     const MAX_TIFF_BYTES: usize = 8 * MAX_IMAGE_BYTES;
     const KVK_ANSI_V: u16 = 0x09;
+    const KVK_COMMAND: u16 = 0x37;
     const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+    const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
     const K_CG_SESSION_EVENT_TAP: u32 = 1;
+    const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+    const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+    const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
     const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+    const CONFLICTING_PASTE_MODIFIERS: u64 =
+        K_CG_EVENT_FLAG_MASK_SHIFT | K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE;
     const NX_DEVICE_LCMD_KEY_MASK: u64 = 0x0000_0008;
     const K_UC_KEY_ACTION_DOWN: u16 = 0;
     const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 0x0000_0001;
@@ -86,8 +93,10 @@ mod platform {
     const PASTEBOARD_WAIT_TIMEOUT: Duration = Duration::from_millis(450);
     const PANEL_HIDE_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
     const APP_REACTIVATE_WAIT_TIMEOUT: Duration = Duration::from_millis(200);
-    const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(45);
-    const KEY_UP_DELAY: Duration = Duration::from_millis(6);
+    const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(75);
+    const MODIFIER_RELEASE_WAIT_TIMEOUT: Duration = Duration::from_millis(160);
+    const CMD_WRAP_DELAY: Duration = Duration::from_millis(4);
+    const KEY_UP_DELAY: Duration = Duration::from_millis(12);
     const POLL_STEP: Duration = Duration::from_millis(4);
 
     static PASTE_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -100,6 +109,7 @@ mod platform {
         fn CGDisplayModelNumber(display: u32) -> u32;
         fn CGDisplaySerialNumber(display: u32) -> u32;
         fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
         fn CGEventSourceSetKeyboardType(source: *mut c_void, keyboard_type: u32);
         fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
         fn CGEventCreateKeyboardEvent(
@@ -702,8 +712,10 @@ mod platform {
         }
     }
 
-    /// Returns `true` if macOS Accessibility permission is granted for SupremeCommander (required to
-    /// synthesize `⌘V` into the previously active application).
+    /// Returns `true` if macOS Accessibility permission is granted for SupremeCommander (which
+    /// composes `kTCCServicePostEvent` on macOS). We intentionally query `AXIsProcessTrusted()`
+    /// rather than `CGPreflightPostEventAccess()`, because `CGPreflightPostEventAccess()` caches
+    /// `false` for the lifetime of a process that started before Accessibility was enabled.
     pub fn accessibility_trusted() -> bool {
         // SAFETY: `AXIsProcessTrusted` takes no arguments and queries macOS TCC live.
         unsafe { AXIsProcessTrusted() != 0 }
@@ -734,13 +746,12 @@ mod platform {
                 (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
                 (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
             );
-            if dict.is_null() {
-                return AXIsProcessTrusted() != 0;
+            if !dict.is_null() {
+                let _ = AXIsProcessTrustedWithOptions(dict);
+                CFRelease(dict);
             }
-            let trusted = AXIsProcessTrustedWithOptions(dict) != 0;
-            CFRelease(dict);
-            trusted
         }
+        accessibility_trusted()
     }
 
     /// Returns the current `NSPasteboard.generalPasteboard.changeCount`, used to synchronize
@@ -834,8 +845,18 @@ mod platform {
                         }
                     }
 
-                    // 4. Let WindowServer finish handing key-window responder status back.
+                    // 4. Let WindowServer finish handing key-window responder status back, and avoid
+                    // colliding with a still-releasing Shift/Option/Control key (e.g. after `⌘⇧V`).
                     std::thread::sleep(FOCUS_SETTLE_DELAY);
+                    let mod_deadline = Instant::now() + MODIFIER_RELEASE_WAIT_TIMEOUT;
+                    while (hid_modifier_flags() & CONFLICTING_PASTE_MODIFIERS) != 0
+                        && Instant::now() < mod_deadline
+                    {
+                        if PASTE_GENERATION.load(Ordering::Acquire) != generation {
+                            return;
+                        }
+                        std::thread::sleep(POLL_STEP);
+                    }
 
                     // Abort if a newer paste superseded us or the user immediately re-summoned SupremeCommander.
                     if PASTE_GENERATION.load(Ordering::Acquire) != generation
@@ -988,6 +1009,11 @@ mod platform {
         None
     }
 
+    fn hid_modifier_flags() -> u64 {
+        // SAFETY: `CGEventSourceFlagsState` is a thread-safe CoreGraphics read-only query.
+        unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM) }
+    }
+
     fn post_cmd_v(v_keycode: u16, kbd_type: Option<u32>) {
         // SAFETY: CoreGraphics `CGEventSourceCreate`, `CGEventCreateKeyboardEvent`, `CGEventPost`,
         // and `CFRelease` are thread-safe C APIs; every non-null CF object is released exactly once.
@@ -1001,15 +1027,42 @@ mod platform {
             }
             CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
 
+            let flags = K_CG_EVENT_FLAG_MASK_COMMAND | NX_DEVICE_LCMD_KEY_MASK;
+            let wrap_cmd = (hid_modifier_flags() & K_CG_EVENT_FLAG_MASK_COMMAND) == 0;
+            let cmd_down = if wrap_cmd {
+                CGEventCreateKeyboardEvent(source, KVK_COMMAND, true)
+            } else {
+                std::ptr::null_mut()
+            };
+            let cmd_up = if wrap_cmd {
+                CGEventCreateKeyboardEvent(source, KVK_COMMAND, false)
+            } else {
+                std::ptr::null_mut()
+            };
             let key_down = CGEventCreateKeyboardEvent(source, v_keycode, true);
             let key_up = CGEventCreateKeyboardEvent(source, v_keycode, false);
             if !key_down.is_null() && !key_up.is_null() {
-                let flags = K_CG_EVENT_FLAG_MASK_COMMAND | NX_DEVICE_LCMD_KEY_MASK;
+                if !cmd_down.is_null() {
+                    CGEventSetFlags(cmd_down, flags);
+                    CGEventPost(K_CG_SESSION_EVENT_TAP, cmd_down);
+                    std::thread::sleep(CMD_WRAP_DELAY);
+                }
                 CGEventSetFlags(key_down, flags);
                 CGEventSetFlags(key_up, flags);
                 CGEventPost(K_CG_SESSION_EVENT_TAP, key_down);
                 std::thread::sleep(KEY_UP_DELAY);
                 CGEventPost(K_CG_SESSION_EVENT_TAP, key_up);
+                if !cmd_up.is_null() {
+                    std::thread::sleep(CMD_WRAP_DELAY);
+                    CGEventSetFlags(cmd_up, 0);
+                    CGEventPost(K_CG_SESSION_EVENT_TAP, cmd_up);
+                }
+            }
+            if !cmd_up.is_null() {
+                CFRelease(cmd_up);
+            }
+            if !cmd_down.is_null() {
+                CFRelease(cmd_down);
             }
             if !key_up.is_null() {
                 CFRelease(key_up);

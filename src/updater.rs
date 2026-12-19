@@ -33,10 +33,13 @@ impl UpdateState {
 
     pub fn menu_enabled(&self) -> bool {
         #[cfg(sparkle)]
-        if matches!(self, Self::Busy) {
-            return false;
+        {
+            !matches!(self, Self::Busy)
         }
-        true
+        #[cfg(not(sparkle))]
+        {
+            true
+        }
     }
 }
 
