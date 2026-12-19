@@ -1,6 +1,6 @@
 cask "supremecommander" do
-  version "0.2.0"
-  sha256 "19867c101badd1caf9e07ff197dfdb96855d0fd60655af276a7215bc1d240a28"
+  version "0.2.1"
+  sha256 "95bac8181fa45cd2a152b173c3059a05edb50a0651a29093984e027ba6031d59"
 
   url "https://github.com/Resplendent-Data/supreme-commander/releases/download/v#{version}/SupremeCommander.dmg"
   name "SupremeCommander"
