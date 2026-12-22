@@ -280,6 +280,9 @@ impl SupremeCommanderState {
         self.apps = apps;
         self.apps_stamp = Some(stamp);
         self.predictor = predictor;
+        if let Some(front) = self.frontmost_app.as_deref() {
+            self.predictor.seed_frontmost(front);
+        }
         self.indexing = false;
         self.recompute_results();
         self.ensure_visible_icons(scale, false);
@@ -382,6 +385,9 @@ impl SupremeCommanderState {
     /// Seeds currently running regular apps & frontmost app from `NSWorkspace` on startup.
     pub fn set_workspace_snapshot(&mut self, frontmost: Option<PathBuf>, running: HashSet<PathBuf>) {
         self.frontmost_app = frontmost.as_deref().map(canonical_key);
+        if let Some(front) = self.frontmost_app.as_deref() {
+            self.predictor.seed_frontmost(front);
+        }
         self.running_apps = running.iter().map(|p| canonical_key(p)).collect();
         if self.live_paste
             && let Some(pid) = frontmost_non_self_pid()
@@ -651,7 +657,19 @@ impl SupremeCommanderState {
                 let Some(app) = self.apps.get(m.app_index).cloned() else {
                     return;
                 };
-                self.predictor.record_explicit_launch(&app.canonical_id);
+                let raw_query = self.query.text.trim().to_owned();
+                if raw_query.is_empty() {
+                    self.predictor.record_explicit_launch(&app.canonical_id);
+                } else {
+                    let app_rank = self
+                        .results
+                        .items
+                        .iter()
+                        .take(index)
+                        .filter(|item| matches!(item, ResultKind::App(_)))
+                        .count();
+                    self.predictor.record_search_launch(&app.canonical_id, &raw_query, app_rank);
+                }
                 tx.haptic(Haptic::Impact(ImpactStrength::Light));
                 if reveal_only {
                     let _ = tx.reveal_path(&app.path);

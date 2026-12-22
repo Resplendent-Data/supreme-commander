@@ -914,4 +914,51 @@ mod tests {
             other => panic!("expected Helldive app match, got {other:?}"),
         }
     }
+
+    #[test]
+    fn searching_and_selecting_an_app_learns_and_reorders_future_searches() {
+        let mut rt = make_runtime("");
+        // Reset predictor to a clean slate so "s" initially ranks by text/starter order.
+        rt.update(|s, _| {
+            s.predictor = AppPredictor::default();
+            s.frontmost_app = None;
+            s.running_apps.clear();
+            s.recompute_results();
+        });
+
+        rt.key(KeyEvent::from(Key::Text("s".into())));
+        rt.frame(1.0 / 60.0);
+
+        // Pick System Settings (ranked below shorter "s" prefix apps initially) via arrow + Enter.
+        let target_pos = rt
+            .state
+            .results
+            .items
+            .iter()
+            .position(|item| {
+                matches!(item, provider::ResultKind::App(m) if rt.state.apps[m.app_index].name == "System Settings")
+            })
+            .expect("System Settings should match 's'");
+        assert!(target_pos > 0, "expected shorter 's' apps ahead of System Settings initially");
+        for _ in 0..target_pos {
+            rt.key(KeyEvent::from(Key::Down));
+        }
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(1.0 / 60.0);
+
+        let reqs = rt.take_path_requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].path.ends_with("System Settings.app"));
+
+        // Re-search "s": System Settings should now be promoted to #1 with a "Top pick" insight!
+        rt.key(KeyEvent::from(Key::Text("s".into())));
+        rt.frame(1.0 / 60.0);
+        match rt.state.results.items.first() {
+            Some(provider::ResultKind::App(m)) => {
+                assert_eq!(rt.state.apps[m.app_index].name, "System Settings");
+                assert_eq!(m.search_insight.as_ref().map(|i| i.label.as_str()), Some("Top pick"));
+            }
+            other => panic!("expected System Settings at #1 after learning, got {other:?}"),
+        }
+    }
 }

@@ -1188,6 +1188,21 @@ fn build_app_row(
         right = right
             .child(reason_el)
             .child(row().gap(6.0).center_y().child(meter).child(pct));
+    } else if let Some(hint) = app_match.search_insight.as_ref() {
+        let mut reason_el = row().gap(5.0).center_y();
+        if hint.is_smart {
+            reason_el = reason_el.child(
+                el().size(5.0, 5.0)
+                    .radius(2.5)
+                    .fill(if selected { p.accent } else { p.meter_fill_soft }),
+            );
+        }
+        reason_el = reason_el.child(
+            text(hint.label.clone())
+                .font(TextStyle::new(11.5, if hint.is_smart && selected { 520.0 } else { 450.0 }))
+                .color(if selected { p.text_secondary } else { p.text_tertiary }),
+        );
+        right = right.child(reason_el);
     } else {
         right = right.child(
             text(app.category.label())

@@ -5,7 +5,8 @@
 //! 2. Explicit SupremeCommander launches (higher learning weight)
 //! 3. One-time cold-start bootstrap from macOS Spotlight `kMDItemLastUsedDate` & `kMDItemUseCount`
 //!
-//! Combines four decayed signals at prediction time:
+//! Combines five adaptive signals at prediction and search time:
+//! - **Query-to-app preference learning** `P(app | query)` with prefix generalization & override adaptation
 //! - **Markov transition probability** `P(app | frontmost_app)` (learns workflows like Cursor -> Ghostty)
 //! - **Multi-timescale exponential recency** (20-minute working set + 3-day momentum)
 //! - **Circadian time-of-day + weekday/weekend affinity** (smoothed 24-hour Gaussian kernel)
@@ -26,8 +27,16 @@ const SHORT_HALF_LIFE_SECS: f64 = 20.0 * 60.0;
 const MED_HALF_LIFE_SECS: f64 = 3.0 * 24.0 * 3600.0;
 /// Half-life for app-to-app Markov transitions (14 days).
 const TRANSITION_HALF_LIFE_SECS: f64 = 14.0 * 24.0 * 3600.0;
+/// Half-life for learned query-to-app search preferences (21 days).
+const QUERY_HALF_LIFE_SECS: f64 = 21.0 * 24.0 * 3600.0;
 /// Maximum tracked outgoing Markov neighbors per source app.
 const MAX_TRANSITIONS_PER_APP: usize = 12;
+/// Maximum distinct normalized search queries persisted in the adaptive query model.
+const MAX_TRACKED_QUERIES: usize = 300;
+/// Maximum apps tracked per normalized search query.
+const MAX_APPS_PER_QUERY: usize = 8;
+/// Maximum character length of a normalized search query recorded in `query_prefs`.
+const MAX_TRACKED_QUERY_CHARS: usize = 32;
 /// Minimum seconds between background passive-observation saves.
 const PASSIVE_SAVE_INTERVAL_SECS: u64 = 25;
 
@@ -35,6 +44,19 @@ const PASSIVE_SAVE_INTERVAL_SECS: u64 = 25;
 pub struct TransitionEdge {
     pub weight: f64,
     pub last_updated: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct QuerySelection {
+    /// Exponentially decayed selection weight for this `(query, app)` pair.
+    pub weight: f64,
+    /// Raw lifetime launches of this app from this exact normalized query.
+    pub count: u32,
+    /// Last Unix timestamp when this query actually launched this app.
+    pub last_used: u64,
+    /// Last Unix timestamp when `weight` was decayed/updated (avoids double-decaying rivals).
+    #[serde(default)]
+    pub weight_updated: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -155,6 +177,21 @@ pub struct PredictBreakdown {
     pub reason: Option<PredictReason>,
 }
 
+/// Decomposed adaptive boost used to rank typed search results.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchBoostBreakdown {
+    /// Combined integer boost added to text match score.
+    pub total_boost: i32,
+    /// Portion driven by learned query-to-app history (exact query + prefix generalization).
+    pub query_boost: i32,
+    /// Portion driven by real-time contextual prediction (Markov + recency + circadian + habit + running).
+    pub context_boost: i32,
+    /// True when this app has a strong learned association with this exact query.
+    pub is_learned_query: bool,
+    /// Primary contextual prediction reason, if any.
+    pub context_reason: Option<PredictReason>,
+}
+
 /// Runtime context snapshot used to rank predicted apps.
 #[derive(Clone, Debug)]
 pub struct PredictContext {
@@ -178,6 +215,9 @@ impl PredictContext {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AppPredictor {
     apps: HashMap<String, AppStats>,
+    /// Learned search query preferences: `normalized_query -> (app_key -> QuerySelection)`.
+    #[serde(default)]
+    query_prefs: HashMap<String, HashMap<String, QuerySelection>>,
     /// Total observed events (used to know when the model has real learned data).
     total_observations: u64,
     /// Whether Spotlight cold-start seeding has already been applied.
@@ -233,6 +273,10 @@ impl AppPredictor {
         !self.seeded_from_spotlight
     }
 
+    pub fn total_observations(&self) -> u64 {
+        self.total_observations
+    }
+
     /// Merges one-time macOS Spotlight metadata (`last_used`, `use_count`) as a gentle prior
     /// so suggestions are personalized immediately on first launch.
     pub fn apply_spotlight_seed(&mut self, seeds: Vec<(String, Option<u64>, u32)>) {
@@ -259,6 +303,15 @@ impl AppPredictor {
         self.save_async(true);
     }
 
+    /// Seeds the initial frontmost app observed on startup so the very first app switch or launch
+    /// already captures an accurate Markov transition.
+    pub fn seed_frontmost(&mut self, app_key: &str) {
+        if self.last_observed_app.is_none() && !app_key.is_empty() {
+            self.last_observed_app = Some(app_key.to_owned());
+            self.last_observed_at = now_secs();
+        }
+    }
+
     /// Records a passive macOS app activation (e.g. clicking or Cmd-Tabbing into an app).
     pub fn record_activation(&mut self, app_key: &str) {
         let now = now_secs();
@@ -271,6 +324,56 @@ impl AppPredictor {
         let now = now_secs();
         self.record_event_at(app_key, now, 2.2, true);
         self.save_async(true);
+    }
+
+    /// Records an explicit launch triggered from a typed search query so future searches for this
+    /// query (and its prefixes/extensions) learn your preferred app over time.
+    pub fn record_search_launch(&mut self, app_key: &str, raw_query: &str, selected_rank: usize) {
+        let now = now_secs();
+        self.record_search_launch_at(app_key, raw_query, selected_rank, now);
+        self.save_async(true);
+    }
+
+    /// Deterministic search-launch update (used directly by unit tests as well as runtime hooks).
+    pub fn record_search_launch_at(
+        &mut self,
+        app_key: &str,
+        raw_query: &str,
+        selected_rank: usize,
+        now: u64,
+    ) {
+        self.record_event_at(app_key, now, 2.2, true);
+
+        let q = normalize_query(raw_query);
+        let q_len = q.chars().count();
+        if q.is_empty() || q_len > MAX_TRACKED_QUERY_CHARS {
+            return;
+        }
+
+        let is_override = selected_rank > 0;
+        // Overriding a higher-ranked default carries stronger corrective signal.
+        let add_weight = if is_override { 1.55 } else { 1.0 };
+        let rival_decay = if is_override { 0.72 } else { 0.94 };
+
+        let bucket = self.query_prefs.entry(q).or_default();
+        for (other_key, sel) in bucket.iter_mut() {
+            let decayed = sel.decayed_weight(now);
+            sel.weight = if other_key == app_key {
+                decayed
+            } else {
+                decayed * rival_decay
+            };
+            sel.weight_updated = now;
+        }
+
+        let entry = bucket.entry(app_key.to_owned()).or_default();
+        entry.weight = (entry.weight + add_weight).min(80.0);
+        entry.count = entry.count.saturating_add(1);
+        entry.last_used = entry.last_used.max(now);
+        entry.weight_updated = now;
+
+        prune_query_bucket(bucket, now);
+        prune_query_prefs(&mut self.query_prefs, now);
     }
 
     /// Deterministic core update (used directly by unit tests as well as runtime hooks).
@@ -341,6 +444,15 @@ impl AppPredictor {
 
     /// Predicts a contextual likelihood score and primary explanation for `app_key`.
     pub fn predict_breakdown(&self, app_key: &str, ctx: &PredictContext) -> PredictBreakdown {
+        self.predict_breakdown_with_frontmost_factor(app_key, ctx, 0.42)
+    }
+
+    fn predict_breakdown_with_frontmost_factor(
+        &self,
+        app_key: &str,
+        ctx: &PredictContext,
+        frontmost_factor: f64,
+    ) -> PredictBreakdown {
         let mut markov_pts = 0.0;
         let mut short_pts = 0.0;
         let mut med_recency_pts = 0.0;
@@ -435,7 +547,7 @@ impl AppPredictor {
         }
 
         let raw_total = markov_pts + short_pts + med_recency_pts + circadian_pts + habit_pts + running_pts;
-        let score = if is_frontmost { raw_total * 0.42 } else { raw_total };
+        let score = if is_frontmost { raw_total * frontmost_factor } else { raw_total };
 
         let reason = if raw_total <= 1.0 {
             None
@@ -478,6 +590,7 @@ impl AppPredictor {
     }
 
     /// Predicts a contextual likelihood score for `app_key` when the search bar is empty.
+    #[cfg(test)]
     pub fn predict_score(&self, app_key: &str, ctx: &PredictContext) -> f64 {
         self.predict_breakdown(app_key, ctx).score
     }
@@ -569,9 +682,147 @@ impl AppPredictor {
         (pred, frontmost, running)
     }
 
-    /// Bounded tie-breaker boost (0..=900) used when filtering by a typed search query.
-    pub fn query_boost(&self, app_key: &str, ctx: &PredictContext) -> i32 {
-        (self.predict_score(app_key, ctx) * 0.85).round().clamp(0.0, 900.0) as i32
+    /// Adaptive search ranking boost combining learned query-to-app preferences (with prefix
+    /// generalization) and continuous real-time contextual prediction (Markov + recency + circadian
+    /// + habit + running status).
+    pub fn search_boost_breakdown(
+        &self,
+        app_key: &str,
+        normalized_query: &str,
+        ctx: &PredictContext,
+    ) -> SearchBoostBreakdown {
+        let q_len = normalized_query.chars().count();
+        // Shorter queries benefit from switching away from the frontmost app; longer explicit
+        // queries should respect what the user spelled out.
+        let frontmost_factor = match q_len {
+            0 => 0.42,
+            1 => 0.65,
+            2 => 0.80,
+            _ => 0.95,
+        };
+        let breakdown = self.predict_breakdown_with_frontmost_factor(app_key, ctx, frontmost_factor);
+        let ctx_score = breakdown.score.max(0.0);
+        // Smooth, strictly monotonic curve (never plateaus so top apps stay cleanly ordered).
+        let context_boost_f = if ctx_score > 0.0 {
+            1_650.0 * (1.0 - (-ctx_score / 750.0).exp()) + 0.15 * ctx_score
+        } else {
+            0.0
+        };
+        let context_boost = context_boost_f.round() as i32;
+
+        let (query_boost_f, is_learned_query) =
+            self.query_affinity_score(app_key, normalized_query, ctx.now_secs);
+        let query_boost = query_boost_f.round() as i32;
+
+        SearchBoostBreakdown {
+            total_boost: query_boost.saturating_add(context_boost),
+            query_boost,
+            context_boost,
+            is_learned_query,
+            context_reason: breakdown.reason,
+        }
+    }
+
+    /// Computes learned query-to-app boost using hierarchical backoff:
+    /// 1. Exact normalized query selections `P(app | q)` + recency
+    /// 2. Longer-query prefix generalization (`stored_q.starts_with(q)` — lets you type fewer chars over time)
+    /// 3. Shorter-query prefix inheritance (`q.starts_with(stored_q)` — carries preference as you keep typing)
+    fn query_affinity_score(&self, app_key: &str, q: &str, now: u64) -> (f64, bool) {
+        if q.is_empty() || self.query_prefs.is_empty() {
+            return (0.0, false);
+        }
+
+        let q_chars = q.chars().count().max(1) as f64;
+        let mut exact_boost = 0.0;
+        let mut has_exact_bucket = false;
+        let mut is_learned_exact = false;
+
+        if let Some(bucket) = self.query_prefs.get(q) {
+            let mut total_w = 0.0;
+            let mut target_w = 0.0;
+            let mut target_last_used = 0u64;
+            let mut max_w = 0.0_f64;
+
+            for (dst, sel) in bucket {
+                let w = sel.decayed_weight(now);
+                if w > 0.02 {
+                    total_w += w;
+                    max_w = max_w.max(w);
+                    if dst == app_key {
+                        target_w = w;
+                        target_last_used = sel.last_used;
+                    }
+                }
+            }
+
+            if total_w > 0.05 {
+                has_exact_bucket = true;
+            }
+            if target_w > 0.05 {
+                let share = target_w / (total_w + 0.6);
+                let strength = (target_w.ln_1p() / 2.2).min(1.35);
+                let age_hours = now.saturating_sub(target_last_used) as f64 / 3600.0;
+                let recency = 220.0 / (1.0 + age_hours / 24.0);
+                exact_boost = 2_400.0 * share * (0.45 + 0.55 * strength) + recency;
+                // Surface "Top pick" only when this app is genuinely the leading learned choice for `q`.
+                is_learned_exact = target_w >= max_w * 0.92 && share >= 0.45;
+            }
+        }
+
+        // Prefix generalization across related learned queries.
+        let mut forward_target = 0.0;
+        let mut forward_total = 0.0;
+        let mut backward_target = 0.0;
+        let mut backward_total = 0.0;
+
+        for (stored_q, bucket) in &self.query_prefs {
+            if stored_q == q {
+                continue;
+            }
+            if stored_q.starts_with(q) {
+                let stored_chars = stored_q.chars().count().max(1) as f64;
+                let ratio = (q_chars / stored_chars).sqrt();
+                for (dst, sel) in bucket {
+                    let w = sel.decayed_weight(now) * ratio;
+                    if w > 0.02 {
+                        forward_total += w;
+                        if dst == app_key {
+                            forward_target += w;
+                        }
+                    }
+                }
+            } else if q.starts_with(stored_q.as_str()) {
+                let stored_chars = stored_q.chars().count().max(1) as f64;
+                let ratio = (stored_chars / q_chars).sqrt();
+                for (dst, sel) in bucket {
+                    let w = sel.decayed_weight(now) * ratio;
+                    if w > 0.02 {
+                        backward_total += w;
+                        if dst == app_key {
+                            backward_target += w;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut gen_boost = 0.0;
+        if forward_target > 0.05 {
+            let share = forward_target / (forward_total + 1.0);
+            let strength = (forward_target.ln_1p() / 2.4).min(1.2);
+            // Dampen longer-query bleed-over whenever `q` itself has explicit exact training.
+            let exact_damp = if has_exact_bucket { 0.25 } else { 1.0 };
+            gen_boost += 1_150.0 * share * (0.45 + 0.55 * strength) * exact_damp;
+        }
+        if backward_target > 0.05 {
+            let share = backward_target / (backward_total + 1.0);
+            let strength = (backward_target.ln_1p() / 2.4).min(1.1);
+            let exact_damp = if has_exact_bucket { 0.25 } else { 1.0 };
+            gen_boost += 720.0 * share * (0.45 + 0.55 * strength) * exact_damp;
+        }
+
+        let total = (exact_boost + gen_boost).min(3_600.0);
+        (total, is_learned_exact)
     }
 
     /// Flushes the model to disk synchronously (called cleanly on quit).
@@ -608,6 +859,38 @@ impl AppPredictor {
     }
 }
 
+impl QuerySelection {
+    fn decayed_weight(&self, now: u64) -> f64 {
+        let updated = if self.weight_updated > 0 { self.weight_updated } else { self.last_used };
+        if updated == 0 {
+            return 0.0;
+        }
+        let dt = now.saturating_sub(updated) as f64;
+        self.weight * decay_factor(dt, QUERY_HALF_LIFE_SECS)
+    }
+}
+
+/// Normalizes a search query consistently across scoring and query-preference storage:
+/// trimmed, lowercased, with runs of whitespace collapsed to a single ASCII space.
+pub fn normalize_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_ws = false;
+        }
+    }
+    out
+}
+
 /// Canonical string key for matching `NSWorkspace` bundle URLs to indexed `AppEntry` records.
 pub fn canonical_key(path: &Path) -> String {
     fs::canonicalize(path)
@@ -621,6 +904,45 @@ fn decay_factor(elapsed_secs: f64, half_life_secs: f64) -> f64 {
         return 1.0;
     }
     0.5_f64.powf(elapsed_secs / half_life_secs)
+}
+
+fn prune_query_bucket(bucket: &mut HashMap<String, QuerySelection>, now: u64) {
+    bucket.retain(|_, sel| sel.decayed_weight(now) >= 0.03);
+    if bucket.len() <= MAX_APPS_PER_QUERY {
+        return;
+    }
+    let mut scored: Vec<(String, f64)> = bucket
+        .iter()
+        .map(|(k, sel)| (k.clone(), sel.decayed_weight(now)))
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let keep: HashSet<String> = scored
+        .into_iter()
+        .take(MAX_APPS_PER_QUERY)
+        .map(|(k, _)| k)
+        .collect();
+    bucket.retain(|k, _| keep.contains(k));
+}
+
+fn prune_query_prefs(map: &mut HashMap<String, HashMap<String, QuerySelection>>, now: u64) {
+    map.retain(|_, bucket| !bucket.is_empty());
+    if map.len() <= MAX_TRACKED_QUERIES {
+        return;
+    }
+    let mut scored: Vec<(String, f64)> = map
+        .iter()
+        .map(|(q, bucket)| {
+            let total: f64 = bucket.values().map(|sel| sel.decayed_weight(now)).sum();
+            (q.clone(), total)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let keep: HashSet<String> = scored
+        .into_iter()
+        .take(MAX_TRACKED_QUERIES)
+        .map(|(k, _)| k)
+        .collect();
+    map.retain(|k, _| keep.contains(k));
 }
 
 fn prune_transitions(map: &mut HashMap<String, TransitionEdge>, now: u64) {
@@ -903,5 +1225,88 @@ mod tests {
         assert!(ts > 1_790_000_000);
         assert!(parse_mdls_utc_timestamp("(null)").is_none());
         assert!(parse_mdls_utc_timestamp("-").is_none());
+    }
+
+    #[test]
+    fn learns_query_preferences_switches_habits_and_generalizes_prefixes() {
+        let mut pred = AppPredictor::default();
+        let t0 = 1_760_000_000u64;
+
+        // Train "ch" -> Chrome (override rank 1).
+        pred.record_search_launch_at("chrome", "ch", 1, t0);
+        let ctx = PredictContext {
+            now_secs: t0 + 60,
+            local_hour: 10,
+            is_weekend: false,
+            frontmost_app: None,
+            running_apps: HashSet::new(),
+        };
+
+        let ch_chrome = pred.search_boost_breakdown("chrome", "ch", &ctx);
+        let ch_chess = pred.search_boost_breakdown("chess", "ch", &ctx);
+        assert!(ch_chrome.is_learned_query);
+        assert!(ch_chrome.query_boost > 1_100);
+        assert_eq!(ch_chess.query_boost, 0);
+
+        // Prefix generalization: "c" inherits boost from "ch", and "chr" inherits from "ch".
+        let c_chrome = pred.search_boost_breakdown("chrome", "c", &ctx);
+        let chr_chrome = pred.search_boost_breakdown("chrome", "chr", &ctx);
+        assert!(c_chrome.query_boost > 300, "expected prefix boost > 300, got {}", c_chrome.query_boost);
+        assert!(chr_chrome.query_boost > 200, "expected extension boost > 200, got {}", chr_chrome.query_boost);
+
+        // Switching habits: after choosing ChatGPT twice for "ch", it cleanly overtakes Chrome!
+        pred.record_search_launch_at("chatgpt", "ch", 1, t0 + 120);
+        pred.record_search_launch_at("chatgpt", "ch", 1, t0 + 180);
+        let ctx2 = PredictContext { now_secs: t0 + 200, ..ctx };
+        let b_chat = pred.search_boost_breakdown("chatgpt", "ch", &ctx2);
+        let b_chr = pred.search_boost_breakdown("chrome", "ch", &ctx2);
+        assert!(
+            b_chat.query_boost > b_chr.query_boost,
+            "ChatGPT should overtake Chrome after 2 overrides: {} vs {}",
+            b_chat.query_boost,
+            b_chr.query_boost
+        );
+        assert!(b_chat.is_learned_query);
+    }
+
+    #[test]
+    fn contextual_search_boost_differentiates_top_apps_without_plateau() {
+        let mut pred = AppPredictor::default();
+        let t0 = 1_760_000_000u64;
+
+        // Make Ghostty a very strong Markov + recent app, and Cursor a strong frequent app.
+        for i in 0..15 {
+            pred.record_event_at("claude", t0 + i * 120, 1.5, false);
+            pred.record_event_at("ghostty", t0 + i * 120 + 20, 2.2, true);
+        }
+        for i in 0..8 {
+            pred.record_event_at("cursor", t0 + i * 180, 1.8, true);
+        }
+
+        let ctx = PredictContext {
+            now_secs: t0 + 1900,
+            local_hour: 10,
+            is_weekend: false,
+            frontmost_app: Some("claude".to_owned()),
+            running_apps: HashSet::from(["ghostty".to_owned(), "cursor".to_owned()]),
+        };
+
+        let g = pred.search_boost_breakdown("ghostty", "g", &ctx);
+        let c = pred.search_boost_breakdown("cursor", "c", &ctx);
+        assert!(g.context_boost > 1_100, "top app should not clamp at old 900 ceiling: {}", g.context_boost);
+        assert!(g.context_boost > c.context_boost, "stronger contextual app must stay strictly ahead");
+    }
+
+    #[test]
+    fn loads_legacy_usage_model_json_without_query_prefs() {
+        let legacy_json = r#"{
+            "apps": {},
+            "total_observations": 42,
+            "seeded_from_spotlight": true
+        }"#;
+        let parsed: AppPredictor =
+            serde_json::from_str(legacy_json).expect("legacy usage_model.json should deserialize");
+        assert_eq!(parsed.total_observations(), 42);
+        assert!(!parsed.needs_spotlight_seed());
     }
 }

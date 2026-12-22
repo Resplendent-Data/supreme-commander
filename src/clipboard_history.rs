@@ -66,6 +66,9 @@ pub struct ClipEntry {
     pub source_app: Option<String>,
     /// Unix timestamp in seconds when copied.
     pub copied_at: u64,
+    /// Number of times this clip was reused/re-copied (helps smart clipboard search rank staples).
+    #[serde(default)]
+    pub use_count: u32,
     pub char_count: usize,
     pub line_count: usize,
     /// Path to persisted PNG file for `ClipKind::Image`.
@@ -98,6 +101,7 @@ impl ClipEntry {
             kind,
             source_app,
             copied_at,
+            use_count: 0,
             char_count,
             line_count,
             image_path: None,
@@ -129,6 +133,7 @@ impl ClipEntry {
             kind: ClipKind::Image,
             source_app,
             copied_at,
+            use_count: 0,
             char_count: 0,
             line_count: 0,
             image_path: if inline_png.is_some() { None } else { Some(meta.path) },
@@ -225,6 +230,7 @@ impl ClipboardHistory {
         {
             let mut existing = self.entries.remove(pos);
             existing.copied_at = copied_at;
+            existing.use_count = existing.use_count.saturating_add(1);
             if source_app.is_some() {
                 existing.source_app = source_app;
             }
@@ -271,6 +277,7 @@ impl ClipboardHistory {
         }) {
             let mut existing = self.entries.remove(pos);
             existing.copied_at = copied_at;
+            existing.use_count = existing.use_count.saturating_add(1);
             if source_app.is_some() {
                 existing.source_app = source_app;
             }
@@ -307,6 +314,7 @@ impl ClipboardHistory {
         let pos = self.entries.iter().position(|e| e.id == id)?;
         let mut entry = self.entries.remove(pos);
         entry.copied_at = now_secs();
+        entry.use_count = entry.use_count.saturating_add(1);
         let payload = if entry.kind == ClipKind::Image {
             PromotedClip::Image {
                 path: entry.image_path.clone(),
@@ -360,32 +368,86 @@ impl ClipboardHistory {
             .collect()
     }
 
-    /// Filters entries by `query` (case-insensitive multi-token match across text, kind, dimensions, and source app).
+    /// Filters and ranks entries by `query` (case-insensitive multi-token match across text,
+    /// preview, kind, dimensions, and source app) combining match quality, recency, and reuse frequency.
     pub fn search(&self, query: &str) -> Vec<usize> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return (0..self.entries.len()).collect();
         }
         let terms: Vec<&str> = q.split_whitespace().collect();
-        self.entries
+        let mut scored: Vec<(usize, i32)> = self
+            .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| {
+            .filter_map(|(i, entry)| {
                 let text_lower = entry.text.to_lowercase();
+                let preview_lower = entry.preview.to_lowercase();
                 let app_lower = entry
                     .source_app
                     .as_deref()
                     .map(str::to_lowercase)
                     .unwrap_or_default();
                 let kind_lower = entry.kind.label().to_lowercase();
-                terms.iter().all(|term| {
-                    text_lower.contains(term)
-                        || app_lower.contains(term)
-                        || kind_lower.contains(term)
-                })
+
+                let mut match_score = 0i32;
+                for term in &terms {
+                    let text_pos = text_lower.find(term);
+                    let app_pos = app_lower.find(term);
+                    let kind_hit = kind_lower.contains(term);
+                    if text_pos.is_none() && app_pos.is_none() && !kind_hit {
+                        return None;
+                    }
+                    let mut term_best = 0i32;
+                    if let Some(pos) = text_pos {
+                        let boundary = pos == 0
+                            || text_lower[..pos]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| !c.is_alphanumeric());
+                        let pos_pen = (pos.min(120) as i32) / 2;
+                        let s = if preview_lower.starts_with(term) {
+                            220
+                        } else if boundary {
+                            165 - pos_pen / 2
+                        } else {
+                            95 - pos_pen
+                        };
+                        term_best = term_best.max(s);
+                    }
+                    if let Some(pos) = app_pos {
+                        let s = if app_lower == *term {
+                            190
+                        } else if pos == 0 {
+                            150
+                        } else {
+                            105
+                        };
+                        term_best = term_best.max(s);
+                    }
+                    if kind_hit {
+                        term_best = term_best.max(if kind_lower == *term { 140 } else { 90 });
+                    }
+                    match_score += term_best;
+                }
+
+                if preview_lower == q || text_lower.trim() == q {
+                    match_score += 500;
+                } else if preview_lower.starts_with(&q) {
+                    match_score += 280;
+                } else if text_lower.contains(&q) {
+                    match_score += 140;
+                }
+
+                // Recency prior based on list position + learned reuse frequency bonus.
+                let recency = (260.0 / (1.0 + i as f64 / 4.0)).round() as i32;
+                let reuse = (130.0 * f64::from(entry.use_count).ln_1p().min(4.0)).round() as i32;
+                Some((i, match_score + recency + reuse))
             })
-            .map(|(i, _)| i)
-            .collect()
+            .collect();
+
+        scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.into_iter().map(|(i, _)| i).collect()
     }
 
     pub fn save_async(&self) {
@@ -801,6 +863,28 @@ mod tests {
         assert_eq!(hist.search("image").len(), 1);
         assert_eq!(hist.search("320x200").len(), 1);
         assert_eq!(hist.search("safari").len(), 1);
+    }
+
+    #[test]
+    fn clipboard_search_ranks_prefix_and_frequently_reused_clips_higher() {
+        let mut hist = ClipboardHistory::default();
+        assert!(hist.push_at("deploy-prod --region us-east-1".into(), Some("Ghostty".into()), 100, false));
+        let staple_id = hist.entries()[0].id;
+        // Reuse the deploy command several times so it becomes a staple.
+        for _ in 0..4 {
+            hist.promote_by_id(staple_id);
+        }
+        // Later copy a long paragraph that only mentions "deploy" mid-text.
+        assert!(hist.push_at(
+            "Remember to check the changelog before you mention deploy in Slack".into(),
+            Some("Notes".into()),
+            200,
+            false,
+        ));
+
+        let matches = hist.search("deploy");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(hist.entries()[matches[0]].id, staple_id);
     }
 
     #[test]

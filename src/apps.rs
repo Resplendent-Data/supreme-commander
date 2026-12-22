@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::predictor::{AppPredictor, PredictContext};
+use crate::predictor::{AppPredictor, PredictContext, PredictReason, normalize_query};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppCategory {
@@ -40,6 +40,12 @@ pub struct AppEntry {
     pub name: String,
     /// Pre-lowercased name for zero-allocation matching.
     pub name_lower: String,
+    /// Precomputed characters of `name` (used for CamelCase / word-boundary scoring).
+    name_chars: Vec<char>,
+    /// Precomputed lowercased characters of `name` (aligned 1:1 with `name_chars` for highlight indices).
+    lower_chars: Vec<char>,
+    /// Precomputed `(start, end)` alphanumeric word character spans in `name_chars`.
+    words: Vec<(usize, usize)>,
     /// Precomputed word/CamelCase initials (e.g., "Activity Monitor" -> "am").
     pub acronym: String,
     /// Filesystem path to the `.app` bundle (used for open/reveal).
@@ -62,12 +68,23 @@ pub struct PredictionInsight {
     pub is_workflow: bool,
 }
 
+/// Concise explanation attached to smart typed-search results when learned query history or
+/// real-time contextual prediction influenced ranking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchInsight {
+    /// Short human-readable label (e.g. "Top pick", "After Cursor", "Just used", "Frequent").
+    pub label: String,
+    /// True for learned query picks or Markov workflow transitions (rendered with subtle accent dot).
+    pub is_smart: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct AppMatch {
     pub app_index: usize,
     pub score: i32,
     pub matched_indices: Vec<usize>,
     pub prediction: Option<PredictionInsight>,
+    pub search_insight: Option<SearchInsight>,
 }
 
 impl AppEntry {
@@ -87,11 +104,34 @@ impl AppEntry {
         if name.is_empty() || name.starts_with('.') {
             return None;
         }
-        let name_lower = name.to_lowercase();
-        let acronym = compute_acronym(&name);
+        let name_chars: Vec<char> = name.chars().collect();
+        // Keep `lower_chars` strictly 1:1 with `name_chars` so match indices always map cleanly
+        // back to UTF-8 character positions in `name` (even for multi-char Unicode case folding).
+        let lower_chars: Vec<char> = name_chars
+            .iter()
+            .map(|c| c.to_lowercase().next().unwrap_or(*c))
+            .collect();
+        let name_lower: String = lower_chars.iter().collect();
+        let words = compute_word_spans(&name_chars);
+        let acronym: String = words
+            .iter()
+            .filter_map(|&(start, _)| lower_chars.get(start).copied())
+            .collect();
         let id = path.to_string_lossy().into_owned();
         let canonical_id = icon_path.to_string_lossy().into_owned();
-        Some(Self { id, canonical_id, name, name_lower, acronym, path, icon_path, category })
+        Some(Self {
+            id,
+            canonical_id,
+            name,
+            name_lower,
+            name_chars,
+            lower_chars,
+            words,
+            acronym,
+            path,
+            icon_path,
+            category,
+        })
     }
 }
 
@@ -309,14 +349,14 @@ pub fn search_apps(
     query: &str,
     limit: usize,
 ) -> Vec<AppMatch> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        let frontmost_name = ctx.frontmost_app.as_deref().and_then(|front| {
-            apps.iter()
-                .find(|a| a.canonical_id == front)
-                .map(|a| a.name.as_str())
-        });
+    let q = normalize_query(query);
+    let frontmost_name = ctx.frontmost_app.as_deref().and_then(|front| {
+        apps.iter()
+            .find(|a| a.canonical_id == front)
+            .map(|a| a.name.as_str())
+    });
 
+    if q.is_empty() {
         let mut scored: Vec<(usize, i32, crate::predictor::PredictBreakdown)> = apps
             .iter()
             .enumerate()
@@ -359,7 +399,7 @@ pub fn search_apps(
                     let prob = ((breakdown.score - max_score) / PREDICTION_SOFTMAX_TEMP).exp() / denom;
                     let percent = (prob * 100.0).round().clamp(1.0, 99.0) as u8;
                     let bar_fill = (prob / top_prob.max(0.35)).powf(0.62).clamp(0.10, 1.0) as f32;
-                    let is_workflow = matches!(reason, crate::predictor::PredictReason::AfterFrontmost);
+                    let is_workflow = matches!(reason, PredictReason::AfterFrontmost);
                     PredictionInsight {
                         percent,
                         bar_fill,
@@ -367,74 +407,276 @@ pub fn search_apps(
                         is_workflow,
                     }
                 });
-                AppMatch { app_index, score, matched_indices: Vec::new(), prediction }
+                AppMatch {
+                    app_index,
+                    score,
+                    matched_indices: Vec::new(),
+                    prediction,
+                    search_insight: None,
+                }
             })
             .collect();
     }
 
     let q_chars: Vec<char> = q.chars().collect();
-    let mut results: Vec<AppMatch> = Vec::with_capacity(limit.min(32));
+    // Gently fade the static cold-start tie-breaker once personal usage history accumulates.
+    let starter_scale = if predictor.total_observations() < 25 { 0.5 } else { 0.2 };
+    let mut candidates: Vec<(AppMatch, crate::predictor::SearchBoostBreakdown)> =
+        Vec::with_capacity(limit.min(32));
 
     for (idx, app) in apps.iter().enumerate() {
         if let Some((base_score, indices)) = score_app(app, &q, &q_chars) {
-            let boost = predictor.query_boost(&app.canonical_id, ctx);
-            results.push(AppMatch {
-                app_index: idx,
-                score: base_score + boost,
-                matched_indices: indices,
-                prediction: None,
-            });
+            let boost = predictor.search_boost_breakdown(&app.canonical_id, &q, ctx);
+            let starter = (f64::from(starter_priority(&app.name_lower)) * starter_scale).round() as i32;
+            let total_score = base_score.saturating_add(boost.total_boost).saturating_add(starter);
+            candidates.push((
+                AppMatch {
+                    app_index: idx,
+                    score: total_score,
+                    matched_indices: indices,
+                    prediction: None,
+                    search_insight: None,
+                },
+                boost,
+            ));
         }
     }
 
-    results.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| apps[a.app_index].name.len().cmp(&apps[b.app_index].name.len()))
-            .then_with(|| apps[a.app_index].name_lower.cmp(&apps[b.app_index].name_lower))
+    candidates.sort_by(|a, b| {
+        b.0.score
+            .cmp(&a.0.score)
+            .then_with(|| b.1.query_boost.cmp(&a.1.query_boost))
+            .then_with(|| b.1.total_boost.cmp(&a.1.total_boost))
+            .then_with(|| apps[a.0.app_index].name.len().cmp(&apps[b.0.app_index].name.len()))
+            .then_with(|| apps[a.0.app_index].name_lower.cmp(&apps[b.0.app_index].name_lower))
     });
-    results.truncate(limit);
-    results
+    candidates.truncate(limit);
+
+    let multiple_results = candidates.len() > 1;
+    candidates
+        .into_iter()
+        .map(|(mut m, boost)| {
+            m.search_insight = if boost.is_learned_query {
+                Some(SearchInsight { label: "Top pick".to_owned(), is_smart: true })
+            } else if multiple_results && let Some(reason) = boost.context_reason {
+                let is_smart = matches!(reason, PredictReason::AfterFrontmost);
+                if boost.context_boost >= 160 || is_smart || matches!(reason, PredictReason::Running) {
+                    Some(SearchInsight { label: reason.label(frontmost_name), is_smart })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            m
+        })
+        .collect()
 }
 
 fn score_app(app: &AppEntry, q: &str, q_chars: &[char]) -> Option<(i32, Vec<usize>)> {
-    let name_chars: Vec<char> = app.name.chars().collect();
-    let lower_chars: Vec<char> = app.name_lower.chars().collect();
-    let len_penalty = (name_chars.len() as i32).min(60) * 4;
-
-    if app.name_lower == q {
-        return Some((10_000, (0..name_chars.len()).collect()));
-    }
-    if app.name_lower.starts_with(q) {
-        return Some((7_000 - len_penalty, (0..q_chars.len()).collect()));
-    }
-    if let Some(start_char) = find_word_prefix(&name_chars, &lower_chars, q_chars) {
-        let pos_penalty = (start_char as i32) * 20;
-        let indices = (start_char..start_char + q_chars.len()).collect();
-        return Some((5_600 - pos_penalty - len_penalty, indices));
-    }
-    if q_chars.len() >= 2 && app.acronym.starts_with(q) {
-        let indices = acronym_char_indices(&name_chars, q_chars.len());
-        return Some((5_200 - len_penalty, indices));
-    }
-    if let Some(start_char) = find_subslice(&lower_chars, q_chars) {
-        let pos_penalty = (start_char as i32) * 18;
-        let indices = (start_char..start_char + q_chars.len()).collect();
-        return Some((4_000 - pos_penalty - len_penalty, indices));
-    }
-    fuzzy_subsequence(&name_chars, &lower_chars, q_chars)
-        .map(|(score, indices)| (score - len_penalty, indices))
-}
-
-fn find_word_prefix(orig: &[char], lower: &[char], q: &[char]) -> Option<usize> {
-    if q.is_empty() || q.len() > lower.len() {
+    let n = app.lower_chars.len();
+    let m = q_chars.len();
+    if m == 0 || n == 0 {
         return None;
     }
-    for i in 1..=(lower.len() - q.len()) {
-        if is_word_start(orig, i) && &lower[i..i + q.len()] == q {
-            return Some(i);
+
+    if app.name_lower == q {
+        return Some((6_000, (0..n).collect()));
+    }
+
+    let mut best: Option<(i32, Vec<usize>)> = None;
+    let consider = |best: &mut Option<(i32, Vec<usize>)>, cand: Option<(i32, Vec<usize>)>| {
+        if let Some((s, idx)) = cand
+            && best.as_ref().is_none_or(|(bs, _)| s > *bs)
+        {
+            *best = Some((s, idx));
+        }
+    };
+
+    // 1. Name prefix match.
+    if m <= n && &app.lower_chars[..m] == q_chars {
+        let cov = m as f32 / n as f32;
+        let len_penalty = (n as i32).min(48) * 3;
+        let score = 4_400 + (cov * 450.0).round() as i32 - len_penalty;
+        consider(&mut best, Some((score, (0..m).collect())));
+    }
+
+    // 2. Word exact match or word-boundary prefix match (starting at word 1+).
+    consider(&mut best, score_word_match(app, q_chars));
+
+    // 3. Acronym match (exact acronym like "am"/"sc"/"vsc" or prefix acronym like "vs").
+    if m >= 2 && app.acronym.starts_with(q) {
+        let acro_len = app.words.len().max(1);
+        let len_penalty = (n as i32).min(48) * 2;
+        let indices: Vec<usize> = app.words.iter().take(m).map(|&(start, _)| start).collect();
+        let score = if app.acronym == q {
+            4_160 - len_penalty
+        } else {
+            let cov = m as f32 / acro_len as f32;
+            3_820 + (cov * 220.0).round() as i32 - len_penalty
+        };
+        consider(&mut best, Some((score, indices)));
+    }
+
+    // 4. Multi-word token queries (e.g. "vs code", "sys set", "chrome google").
+    if q.contains(' ') {
+        consider(&mut best, score_multi_word(app, q));
+    }
+
+    // 5. Contiguous substring match (non-word-start).
+    if let Some(start_char) = find_subslice(&app.lower_chars, q_chars) {
+        let len_penalty = (n as i32).min(48) * 2;
+        let score = if m == 1 {
+            // Single-character mid-word hits stay well below prefix/word-prefix matches so typing
+            // "a" never lets "Safari" hijack apps starting with "A".
+            1_900 - (start_char as i32 * 15).min(240) - len_penalty
+        } else {
+            let cov = m as f32 / n as f32;
+            let pos_penalty = (start_char as i32 * 16).min(260);
+            let end_bonus = if start_char + m == n { 180 } else { 0 };
+            3_150 + (cov * 520.0).round() as i32 + end_bonus - pos_penalty - len_penalty
+        };
+        consider(&mut best, Some((score, (start_char..start_char + m).collect())));
+    }
+
+    // 6. Optimal DP fuzzy subsequence (e.g. "vscode" -> Visual Studio Code, "ghst" -> Ghostty).
+    if m >= 2 && !q.contains(' ') {
+        consider(&mut best, score_dp_fuzzy(app, q_chars));
+    }
+
+    if best.is_some() {
+        return best;
+    }
+
+    // 7. Typo-tolerant fallback (only when no direct or fuzzy subsequence matched).
+    if m >= 3 && !q.contains(' ') {
+        return score_typo_fallback(app, q_chars);
+    }
+
+    None
+}
+
+fn score_word_match(app: &AppEntry, q_chars: &[char]) -> Option<(i32, Vec<usize>)> {
+    let n = app.lower_chars.len();
+    let m = q_chars.len();
+    let len_penalty = (n as i32).min(48) * 2;
+    let mut best: Option<(i32, Vec<usize>)> = None;
+
+    for (word_idx, &(start, end)) in app.words.iter().enumerate() {
+        if word_idx == 0 {
+            continue;
+        }
+        if start + m > n || &app.lower_chars[start..start + m] != q_chars {
+            continue;
+        }
+        let word_len = (end - start).max(1);
+        let word_pos_penalty = (word_idx as i32) * 35;
+        let score = if m == word_len {
+            let cov = m as f32 / n as f32;
+            4_280 + (cov * 320.0).round() as i32 - word_pos_penalty - len_penalty
+        } else {
+            let word_cov = (m as f32 / word_len as f32).min(1.0);
+            4_060 + (word_cov * 240.0).round() as i32 - word_pos_penalty - len_penalty
+        };
+        if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+            best = Some((score, (start..start + m).collect()));
         }
     }
+    best
+}
+
+fn score_multi_word(app: &AppEntry, q: &str) -> Option<(i32, Vec<usize>)> {
+    let tokens: Vec<&str> = q.split(' ').filter(|t| !t.is_empty()).collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+
+    let mut used = vec![false; app.lower_chars.len()];
+    let mut all_indices: Vec<usize> = Vec::new();
+    let mut token_sum = 0i32;
+    let mut first_positions: Vec<usize> = Vec::with_capacity(tokens.len());
+
+    for token in &tokens {
+        let t_chars: Vec<char> = token.chars().collect();
+        let (t_score, t_indices) = score_single_token(app, token, &t_chars, &used)?;
+        if let Some(&first) = t_indices.first() {
+            first_positions.push(first);
+        }
+        for idx in t_indices {
+            used[idx] = true;
+            all_indices.push(idx);
+        }
+        token_sum += t_score;
+    }
+
+    all_indices.sort_unstable();
+    all_indices.dedup();
+
+    let in_order = first_positions.windows(2).all(|w| w[0] <= w[1]);
+    let avg = token_sum / tokens.len() as i32;
+    let order_penalty = if in_order { 0 } else { 180 };
+    let len_penalty = (app.lower_chars.len() as i32).min(48) * 2;
+    let score = (avg - order_penalty - len_penalty).clamp(2_800, 4_550);
+    Some((score, all_indices))
+}
+
+/// Scores one whitespace-separated token against `app`, avoiding reusing already-claimed spans.
+fn score_single_token(
+    app: &AppEntry,
+    token: &str,
+    t_chars: &[char],
+    used: &[bool],
+) -> Option<(i32, Vec<usize>)> {
+    let n = app.lower_chars.len();
+    let m = t_chars.len();
+    if m == 0 || m > n {
+        return None;
+    }
+
+    let has_unused = |range: std::ops::Range<usize>| range.clone().any(|i| !used[i]);
+
+    // 1. Word exact or word prefix (preferring unused words).
+    let mut best_word: Option<(i32, Vec<usize>)> = None;
+    for &(start, end) in &app.words {
+        if start + m <= n
+            && &app.lower_chars[start..start + m] == t_chars
+            && has_unused(start..start + m)
+        {
+            let word_len = (end - start).max(1);
+            let s = if m == word_len { 4_480 } else { 4_260 };
+            if best_word.as_ref().is_none_or(|(bs, _)| s > *bs) {
+                best_word = Some((s, (start..start + m).collect()));
+            }
+        }
+    }
+    if best_word.is_some() {
+        return best_word;
+    }
+
+    // 2. Acronym prefix (e.g. "vs" in "vs code" -> Visual Studio Code).
+    if m >= 2 && app.acronym.starts_with(token) {
+        let indices: Vec<usize> = app.words.iter().take(m).map(|&(start, _)| start).collect();
+        if indices.iter().any(|&i| !used[i]) {
+            return Some((4_120, indices));
+        }
+    }
+
+    // 3. Unused contiguous substring.
+    for start in 0..=(n - m) {
+        if &app.lower_chars[start..start + m] == t_chars && has_unused(start..start + m) {
+            let s = if m == 1 { 3_100 } else { 3_680 };
+            return Some((s, (start..start + m).collect()));
+        }
+    }
+
+    // 4. DP fuzzy subsequence for multi-char token.
+    if m >= 2
+        && let Some((s, indices)) = score_dp_fuzzy(app, t_chars)
+        && indices.iter().any(|&i| !used[i])
+    {
+        return Some((s, indices));
+    }
+
     None
 }
 
@@ -445,73 +687,268 @@ fn find_subslice(haystack: &[char], needle: &[char]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+fn is_subsequence(haystack: &[char], needle: &[char]) -> bool {
+    let mut qi = 0usize;
+    for &ch in haystack {
+        if qi < needle.len() && ch == needle[qi] {
+            qi += 1;
+        }
+    }
+    qi == needle.len()
+}
+
 fn is_word_start(chars: &[char], idx: usize) -> bool {
     if idx == 0 {
         return true;
     }
     let prev = chars[idx - 1];
     let curr = chars[idx];
+    let next = chars.get(idx + 1).copied();
     prev.is_whitespace()
         || matches!(prev, '-' | '_' | '.' | '/')
         || (prev.is_lowercase() && curr.is_uppercase())
+        || (prev.is_uppercase() && curr.is_uppercase() && next.is_some_and(char::is_lowercase))
+        || (prev.is_ascii_digit() && curr.is_alphabetic())
+        || (prev.is_alphabetic() && curr.is_ascii_digit())
 }
 
-fn compute_acronym(name: &str) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    let mut out = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        if c.is_alphanumeric() && is_word_start(&chars, i) {
-            for lc in c.to_lowercase() {
-                out.push(lc);
-            }
+fn compute_word_spans(chars: &[char]) -> Vec<(usize, usize)> {
+    let n = chars.len();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if !chars[i].is_alphanumeric() {
+            i += 1;
+            continue;
         }
-    }
-    out
-}
-
-fn acronym_char_indices(chars: &[char], take: usize) -> Vec<usize> {
-    let mut indices = Vec::with_capacity(take);
-    for (i, &c) in chars.iter().enumerate() {
-        if c.is_alphanumeric() && is_word_start(chars, i) {
-            indices.push(i);
-            if indices.len() == take {
-                break;
-            }
+        let start = i;
+        i += 1;
+        while i < n && chars[i].is_alphanumeric() && !is_word_start(chars, i) {
+            i += 1;
         }
+        spans.push((start, i));
     }
-    indices
+    spans
 }
 
-fn fuzzy_subsequence(orig: &[char], lower: &[char], q: &[char]) -> Option<(i32, Vec<usize>)> {
-    let mut indices = Vec::with_capacity(q.len());
-    let mut score = 1_800i32;
-    let mut qi = 0usize;
-    let mut prev_match: Option<usize> = None;
+/// Optimal 2D DP subsequence alignment maximizing word-boundary & consecutive-run quality.
+fn score_dp_fuzzy(app: &AppEntry, q: &[char]) -> Option<(i32, Vec<usize>)> {
+    let m = q.len();
+    let n = app.lower_chars.len();
+    if m < 2 || m > n || n > 96 || !is_subsequence(&app.lower_chars, q) {
+        return None;
+    }
 
-    for (i, &ch) in lower.iter().enumerate() {
-        if qi < q.len() && ch == q[qi] {
-            indices.push(i);
-            if is_word_start(orig, i) {
-                score += 180;
-            }
-            if let Some(prev) = prev_match {
-                if i == prev + 1 {
-                    score += 150;
-                } else {
-                    let gap = (i - prev - 1) as i32;
-                    score -= (gap * 24).min(240);
-                }
-            } else if i == 0 {
-                score += 220;
+    let word_start: Vec<bool> = (0..n).map(|i| is_word_start(&app.name_chars, i)).collect();
+    let neg_inf = i32::MIN / 4;
+    let mut dp = vec![neg_inf; m * n];
+    let mut back = vec![usize::MAX; m * n];
+
+    for ni in 0..n {
+        if app.lower_chars[ni] == q[0] {
+            let s = if ni == 0 {
+                280
+            } else if word_start[ni] {
+                210 - (ni as i32 * 4).min(60)
             } else {
-                score -= (i as i32 * 14).min(180);
-            }
-            prev_match = Some(i);
-            qi += 1;
+                -(ni as i32 * 22).min(180)
+            };
+            dp[ni] = s;
         }
     }
 
-    if qi == q.len() { Some((score.max(200), indices)) } else { None }
+    for (qi, &qc) in q.iter().enumerate().skip(1) {
+        let row_off = qi * n;
+        let prev_row = (qi - 1) * n;
+        for ni in qi..n {
+            if app.lower_chars[ni] != qc {
+                continue;
+            }
+            let ws_bonus = if word_start[ni] { 220 } else { 0 };
+            let mut best_val = neg_inf;
+            let mut best_prev = usize::MAX;
+            for pi in (qi - 1)..ni {
+                let prev_score = dp[prev_row + pi];
+                if prev_score <= neg_inf / 2 {
+                    continue;
+                }
+                let trans = if pi + 1 == ni {
+                    260 + if word_start[ni] { 60 } else { 0 }
+                } else {
+                    let gap = (ni - pi - 1) as i32;
+                    let gap_pen = if word_start[ni] {
+                        (gap * 8).min(90)
+                    } else {
+                        (gap * 26).min(220)
+                    };
+                    ws_bonus - gap_pen
+                };
+                let cand = prev_score + trans;
+                if cand > best_val {
+                    best_val = cand;
+                    best_prev = pi;
+                }
+            }
+            dp[row_off + ni] = best_val;
+            back[row_off + ni] = best_prev;
+        }
+    }
+
+    let last_row = (m - 1) * n;
+    let mut best_end = usize::MAX;
+    let mut best_raw = neg_inf;
+    for ni in (m - 1)..n {
+        if dp[last_row + ni] > best_raw {
+            best_raw = dp[last_row + ni];
+            best_end = ni;
+        }
+    }
+    if best_end == usize::MAX || best_raw <= neg_inf / 2 {
+        return None;
+    }
+
+    let mut indices = vec![0usize; m];
+    let mut cur = best_end;
+    for qi in (0..m).rev() {
+        indices[qi] = cur;
+        cur = back[qi * n + cur];
+    }
+
+    // Calibrate into [1_700 .. 3_650] based on alignment quality, compactness, and coverage.
+    let mut ws_hits = 0usize;
+    let mut consec_hits = 0usize;
+    for (k, &idx) in indices.iter().enumerate() {
+        if word_start[idx] {
+            ws_hits += 1;
+        }
+        if k > 0 && idx == indices[k - 1] + 1 {
+            consec_hits += 1;
+        }
+    }
+    let span = (indices[m - 1] - indices[0] + 1).max(1) as f32;
+    let compactness = m as f32 / span;
+    let coverage = m as f32 / n as f32;
+    let ws_ratio = ws_hits as f32 / m as f32;
+    let consec_ratio = consec_hits as f32 / (m - 1) as f32;
+    let lead_bonus = if indices[0] == 0 {
+        240
+    } else if word_start[indices[0]] {
+        140
+    } else {
+        0
+    };
+    let len_penalty = (n as i32).min(48) * 2;
+
+    let calibrated = 1_750
+        + lead_bonus
+        + (ws_ratio * 520.0).round() as i32
+        + (consec_ratio * 480.0).round() as i32
+        + (compactness * 380.0).round() as i32
+        + (coverage * 320.0).round() as i32
+        - len_penalty;
+
+    Some((calibrated.clamp(1_650, 3_650), indices))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypoKind {
+    Transposition,
+    SingleEdit,
+}
+
+/// Exact O(m) zero-allocation check for Damerau-Levenshtein distance <= 1 (distinguishing
+/// adjacent character transpositions from generic 1-char insertion/deletion/substitution).
+fn damerau_levenshtein_at_most_1(a: &[char], b: &[char]) -> Option<TypoKind> {
+    let al = a.len();
+    let bl = b.len();
+    if al.abs_diff(bl) > 1 {
+        return None;
+    }
+
+    let common = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    if common == al && common == bl {
+        return Some(TypoKind::Transposition);
+    }
+    if al == bl {
+        if common + 1 < al
+            && a[common] == b[common + 1]
+            && a[common + 1] == b[common]
+            && a[common + 2..] == b[common + 2..]
+        {
+            return Some(TypoKind::Transposition);
+        }
+        if a[common + 1..] == b[common + 1..] {
+            return Some(TypoKind::SingleEdit);
+        }
+        return None;
+    }
+    if al == bl + 1 {
+        return (a[common + 1..] == b[common..]).then_some(TypoKind::SingleEdit);
+    }
+    (a[common..] == b[common + 1..]).then_some(TypoKind::SingleEdit)
+}
+
+fn typo_prefix_guard(q: &[char], cand: &[char]) -> bool {
+    if q.is_empty() || cand.is_empty() {
+        return false;
+    }
+    q[0] == cand[0] || (q.len() >= 2 && cand.len() >= 2 && q[0] == cand[1] && q[1] == cand[0])
+}
+
+/// High-precision typo-tolerant fallback (adjacent transpositions for `len >= 3`, full
+/// Damerau-Levenshtein distance <= 1 for `len >= 4` against app name, prefix, or words).
+fn score_typo_fallback(app: &AppEntry, q: &[char]) -> Option<(i32, Vec<usize>)> {
+    let m = q.len();
+    let n = app.lower_chars.len();
+    if m < 3 || n < 3 {
+        return None;
+    }
+    let transposition_only = m == 3;
+    let mut best: Option<(i32, Vec<usize>)> = None;
+
+    let mut try_span = |start: usize, end: usize, is_full_name: bool, word_idx: usize| {
+        let cand = &app.lower_chars[start..end];
+        if cand.len() < 3 || !typo_prefix_guard(q, cand) {
+            return;
+        }
+        let Some(kind) = damerau_levenshtein_at_most_1(q, cand) else {
+            return;
+        };
+        if transposition_only && kind != TypoKind::Transposition {
+            return;
+        }
+        let base = match (is_full_name, kind) {
+            (true, TypoKind::Transposition) => 2_450,
+            (true, TypoKind::SingleEdit) => 2_250,
+            (false, TypoKind::Transposition) => 2_100,
+            (false, TypoKind::SingleEdit) => 1_900,
+        };
+        let score = base - (word_idx as i32 * 40) - (n as i32).min(48) * 2;
+        if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+            best = Some((score, (start..end).collect()));
+        }
+    };
+
+    // Full app name and name prefixes of length m-1..=m+1.
+    try_span(0, n, true, 0);
+    for len in m.saturating_sub(1)..=(m + 1) {
+        if len >= 3 && len < n {
+            try_span(0, len, false, 0);
+        }
+    }
+
+    // Individual words and word prefixes (e.g. "chroem" -> "Google Chrome").
+    for (word_idx, &(start, end)) in app.words.iter().enumerate() {
+        let wlen = end - start;
+        try_span(start, end, word_idx == 0 && end == n, word_idx);
+        for len in m.saturating_sub(1)..=(m + 1) {
+            if len >= 3 && len < wlen {
+                try_span(start, start + len, false, word_idx);
+            }
+        }
+    }
+
+    best
 }
 
 /// Deterministic app fixture for headless snapshots and unit tests (12 apps so all 10 slots show).
@@ -592,6 +1029,179 @@ mod tests {
         // Typed queries should not attach empty-query prediction telemetry.
         let searched = search_apps(&apps, &pred, &ctx, "gho", 10);
         assert!(searched[0].prediction.is_none());
+    }
+
+    fn custom_apps(names: &[&str]) -> Vec<AppEntry> {
+        names
+            .iter()
+            .filter_map(|name| {
+                AppEntry::from_path(
+                    PathBuf::from(format!("/Applications/{name}.app")),
+                    AppCategory::Application,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn contextual_usage_lets_chrome_beat_chess_and_iterm_beat_terminal() {
+        let apps = custom_apps(&["Chess", "Google Chrome", "Terminal", "iTerm", "Safari"]);
+        let mut pred = AppPredictor::default();
+        let t0 = 1_760_000_000u64;
+
+        let chrome = apps.iter().find(|a| a.name == "Google Chrome").unwrap();
+        let iterm = apps.iter().find(|a| a.name == "iTerm").unwrap();
+        for i in 0..8 {
+            pred.record_event_at(&chrome.canonical_id, t0 + i * 300, 1.5, false);
+            pred.record_event_at(&iterm.canonical_id, t0 + i * 300 + 40, 1.5, false);
+        }
+
+        let ctx = PredictContext {
+            now_secs: t0 + 2500,
+            local_hour: 11,
+            is_weekend: false,
+            frontmost_app: None,
+            running_apps: HashSet::from([chrome.canonical_id.clone(), iterm.canonical_id.clone()]),
+        };
+
+        let ch = search_apps(&apps, &pred, &ctx, "ch", 10);
+        assert_eq!(apps[ch[0].app_index].name, "Google Chrome");
+
+        let term = search_apps(&apps, &pred, &ctx, "term", 10);
+        assert_eq!(apps[term[0].app_index].name, "iTerm");
+    }
+
+    #[test]
+    fn learns_query_overrides_and_generalizes_to_shorter_prefixes_over_time() {
+        let apps = custom_apps(&[
+            "Chess",
+            "ChatGPT",
+            "Google Chrome",
+            "CodeRunner",
+            "Visual Studio Code",
+            "Xcode",
+            "Screenshot",
+            "SupremeCommander",
+        ]);
+        let mut pred = AppPredictor::default();
+        let t0 = 1_760_000_000u64;
+        let ctx = PredictContext {
+            now_secs: t0 + 10,
+            local_hour: 10,
+            is_weekend: false,
+            frontmost_app: None,
+            running_apps: HashSet::new(),
+        };
+
+        // Cold start: prefix match "Chess" beats word-prefix "Google Chrome" on "ch".
+        let before = search_apps(&apps, &pred, &ctx, "ch", 10);
+        assert_eq!(apps[before[0].app_index].name, "Chess");
+
+        // User arrows down and launches Google Chrome for "ch" once -> immediately promoted to #1!
+        let chrome_id = apps.iter().find(|a| a.name == "Google Chrome").unwrap().canonical_id.clone();
+        pred.record_search_launch_at(&chrome_id, "ch", 1, t0 + 20);
+        let ctx2 = PredictContext { now_secs: t0 + 60, ..ctx.clone() };
+        let after = search_apps(&apps, &pred, &ctx2, "ch", 10);
+        assert_eq!(apps[after[0].app_index].name, "Google Chrome");
+        assert_eq!(after[0].search_insight.as_ref().map(|i| i.label.as_str()), Some("Top pick"));
+
+        // Prefix generalization: repeatedly launching Visual Studio Code via "code" teaches shorter "co" too!
+        let vsc_id = apps.iter().find(|a| a.name == "Visual Studio Code").unwrap().canonical_id.clone();
+        pred.record_search_launch_at(&vsc_id, "code", 1, t0 + 100);
+        pred.record_search_launch_at(&vsc_id, "code", 0, t0 + 200);
+        let ctx3 = PredictContext { now_secs: t0 + 250, ..ctx.clone() };
+        let co = search_apps(&apps, &pred, &ctx3, "co", 10);
+        assert_eq!(apps[co[0].app_index].name, "Visual Studio Code");
+
+        // Exact acronym "sc" learns SupremeCommander over Screenshot on override.
+        let sc_id = apps.iter().find(|a| a.name == "SupremeCommander").unwrap().canonical_id.clone();
+        pred.record_search_launch_at(&sc_id, "sc", 1, t0 + 300);
+        let ctx4 = PredictContext { now_secs: t0 + 320, ..ctx };
+        let sc = search_apps(&apps, &pred, &ctx4, "sc", 10);
+        assert_eq!(apps[sc[0].app_index].name, "SupremeCommander");
+    }
+
+    #[test]
+    fn single_letter_query_keeps_prefix_apps_above_midword_matches() {
+        let apps = custom_apps(&["Activity Monitor", "Safari", "Slack"]);
+        let mut pred = AppPredictor::default();
+        let t0 = 1_760_000_000u64;
+
+        // Heavily use Safari & Slack (both contain 'a' mid-word), never use Activity Monitor.
+        let safari_id = apps.iter().find(|a| a.name == "Safari").unwrap().canonical_id.clone();
+        let slack_id = apps.iter().find(|a| a.name == "Slack").unwrap().canonical_id.clone();
+        for i in 0..20 {
+            pred.record_event_at(&safari_id, t0 + i * 60, 2.0, true);
+            pred.record_event_at(&slack_id, t0 + i * 60 + 20, 2.0, true);
+        }
+
+        let ctx = PredictContext {
+            now_secs: t0 + 1300,
+            local_hour: 14,
+            is_weekend: false,
+            frontmost_app: None,
+            running_apps: HashSet::from([safari_id, slack_id]),
+        };
+
+        let a_results = search_apps(&apps, &pred, &ctx, "a", 10);
+        assert_eq!(apps[a_results[0].app_index].name, "Activity Monitor");
+    }
+
+    #[test]
+    fn optimal_dp_alignment_multiword_camel_digits_and_typo_tolerance_work() {
+        let apps = custom_apps(&[
+            "Visual Studio Code",
+            "Google Chrome",
+            "1Password",
+            "Safari",
+            "Ghostty",
+            "Cursor",
+            "Slack",
+            "Zed",
+            "System Settings",
+        ]);
+        let pred = AppPredictor::default();
+        let ctx = PredictContext::current(None, HashSet::new());
+
+        // Optimal DP aligns "vscode" to word starts V(0), S(7), C(14), o(15), d(16), e(17).
+        let vsc = search_apps(&apps, &pred, &ctx, "vscode", 10);
+        assert_eq!(apps[vsc[0].app_index].name, "Visual Studio Code");
+        assert_eq!(vsc[0].matched_indices, vec![0, 7, 14, 15, 16, 17]);
+
+        // Multi-word queries (in-order and out-of-order).
+        let vs_code = search_apps(&apps, &pred, &ctx, "vs code", 10);
+        assert_eq!(apps[vs_code[0].app_index].name, "Visual Studio Code");
+        let reordered = search_apps(&apps, &pred, &ctx, "chrome google", 10);
+        assert_eq!(apps[reordered[0].app_index].name, "Google Chrome");
+        let sys_set = search_apps(&apps, &pred, &ctx, "sys set", 10);
+        assert_eq!(apps[sys_set[0].app_index].name, "System Settings");
+
+        // Digit-to-letter word boundary in "1Password".
+        let pass = search_apps(&apps, &pred, &ctx, "pass", 10);
+        assert_eq!(apps[pass[0].app_index].name, "1Password");
+        assert_eq!(pass[0].matched_indices, vec![1, 2, 3, 4]);
+
+        // Typo tolerance: adjacent transpositions & 1-char edits.
+        for (typo, expected) in [
+            ("sfaari", "Safari"),
+            ("chroem", "Google Chrome"),
+            ("cusror", "Cursor"),
+            ("slakc", "Slack"),
+            ("gohstty", "Ghostty"),
+            ("zde", "Zed"),
+            ("saffari", "Safari"),
+        ] {
+            let res = search_apps(&apps, &pred, &ctx, typo, 10);
+            assert!(
+                !res.is_empty() && apps[res[0].app_index].name == expected,
+                "typo {typo:?} should find {expected}, got {:?}",
+                res.iter().map(|m| &apps[m.app_index].name).collect::<Vec<_>>()
+            );
+        }
+
+        // Nonsense strings still return empty (no false-positive typo matches).
+        assert!(search_apps(&apps, &pred, &ctx, "xyzzy", 10).is_empty());
+        assert!(search_apps(&apps, &pred, &ctx, "helldive", 10).is_empty());
     }
 
     #[cfg(target_os = "macos")]
